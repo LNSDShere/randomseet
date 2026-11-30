@@ -1,0 +1,30 @@
+[params] L1=74496  L2=98688  heads=58179  GRU=173184  TOTAL=231363
+[params] float64 parameter bytes = 1850904 (1.7652 MiB)
+[params] Adam m+v state bytes    = 3701808 (3.5303 MiB)
+[task] episode=129 tokens; validation 40x129=5160 tokens, 40x64=2560 scored
+[task] benchmark copy distance (content k -> answer 65+k) = 65 steps
+[task] scored-position credit distance = 64 (target x[t+1] shift); K_min = inclusive chain covering the write = 65
+[tbptt] T_w=128: write-inside-window coverage = (T_w-64)/T_w = 0.5000 (empirical over 2560 episodes: 0.500000)
+[tbptt] T_w=256: write-inside-window coverage = (T_w-64)/T_w = 0.7500 (empirical over 2560 episodes: 0.750000)
+[tbptt] T_w=129 episode-aligned: every scored position has intra-window offset >= 65 > 64 -> coverage 1.0000 for same-episode writes (offset-128 target remains cross-episode)
+[egc] K_MAIN=96 reaches the write cell with margin 31; K_DIAG=32 cannot reach it (margin -33) -- documented, testable hypothesis
+[refs] uniform-65 acc65 = 0.015385; 3x-chance = 0.046154; constant-predictor = 0.125000; clear marker = 0.5
+[refs] trap zone [3x-chance, 1/8] = [0.046154, 0.125000] -- non-empty; results there are NOT evidence of recall
+[refs] acc8 chance = 0.125000; pvalid uniform = 0.123077
+[ops] per token: mm fwd=230144 bwd=262912; rank1_mul=230144; rank1_add=230144; MAC-equiv=723200
+[ops] per token elementwise: ew_add=8204 ew_mul=5134 div=577 nonlinear=834 vec_reduce=6; vec_dot=0 (OC-11); control excluded (OC-10)
+[ops] 120k-token BPTT run = 8.6784e+10 MAC-equivalents (dense mm + rank1_mul)
+[ops]   rank1_add=2.7617e+10  ew_add=9.8448e+08  ew_mul=6.1608e+08  div=6.9240e+07  nonlinear=1.0008e+08  vec_reduce=7.2000e+05
+[ops] Adam per window (OC-8) x469: ew_mul=5.4255e+08 ew_add=3.2553e+08 div=1.0851e+08 nonlinear=1.0851e+08
+[ops] grad-norm reporting per window (OC-9) x469: ew_mul=1.0851e+08 vec_reduce=1.0851e+08 nonlinear=1.3132e+04
+[ops] lookahead extension (D16): 1876 layer-1-only forward cells = 1.3903e+08 MAC-equiv (0.160% of run total)
+[ops] 8 validation passes (forward mm only) = 9.5003e+09 MAC-equivalents (+ softmax/loss canonical ops per position, argmax reduce per position)
+[egc] K=96: ring depth D=124 slots, ring bytes=1143032 (1.090 MiB)
+[egc] K=32: ring depth D=60 slots, ring bytes=553080 (0.527 MiB)
+[egc] per-event MAC-equiv at K=96: VP L1=1.5811e+07 L2=3.6266e+07 CE=3.6258e+07; A L1=2.2934e+07 L2=5.2834e+07 CE=5.2818e+07 (A adds the span recompute)
+[egc] sparse-Adam affected elements per applied event (D17): L1=82881 L2=189696 CE=181569
+[egc] VP version generation: 14 chain-read stores, 1641472 B = 1.565 MiB
+[egc] analytic live-version bound with 32 pending events: 51.7 MiB (worst case; expected far less; must be measured)
+[mem] BPTT window T_w=256: activation cache ~14874 B/step -> 3.63 MiB
+[mem] per-event unique record <= ~4104 B; thresholds/histograms/stability < 10 KB (fixed arrays)
+ALL ASSERTIONS PASSED

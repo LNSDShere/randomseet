@@ -1,0 +1,36 @@
+[params] L1=74496  L2=98688  heads=58179  GRU=173184  TOTAL=231363
+[params] float64 parameter bytes = 1850904 (1.7652 MiB)
+[params] Adam m+v state bytes    = 3701808 (3.5303 MiB)
+[task] episode=129 tokens; validation 40x129=5160 tokens, 40x64=2560 scored
+[task] benchmark copy distance (content k -> answer 65+k) = 65 steps
+[task] scored-position credit distance = 64 (target x[t+1] shift); K_min = inclusive chain covering the write = 65
+[tbptt] T_w=128: write-inside-window coverage = (T_w-64)/T_w = 0.5000 (empirical over 2560 episodes: 0.500000)
+[tbptt] T_w=256: write-inside-window coverage = (T_w-64)/T_w = 0.7500 (empirical over 2560 episodes: 0.750000)
+[tbptt] T_w=129 episode-aligned: every scored position has intra-window offset >= 65 > 64 -> coverage 1.0000 for same-episode writes (offset-128 target remains cross-episode)
+[egc] K_MAIN=96 reaches the write cell with margin 31; K_DIAG=32 cannot reach it (margin -33) -- documented, testable hypothesis
+[refs] uniform-65 acc65 = 0.015385; 3x-chance = 0.046154; constant-predictor = 0.125000; clear marker = 0.5
+[refs] trap zone [3x-chance, 1/8] = [0.046154, 0.125000] -- non-empty; results there are NOT evidence of recall
+[refs] acc8 chance = 0.125000; pvalid uniform = 0.123077
+[ops] per token: mm fwd=230144 bwd=262912; rank1_mul=230144; rank1_add=230144; MAC-equiv=723200
+[ops] per token elementwise: ew_add=8204 ew_mul=5199 div=577 nonlinear=834 vec_reduce=6; vec_dot=0 (OC-11); control excluded (OC-10)
+[ops] 120k-token BPTT run = 8.6784e+10 MAC-equivalents (dense mm + rank1_mul)
+[ops]   rank1_add=2.7617e+10  ew_add=9.8448e+08  ew_mul=6.2388e+08  div=6.9240e+07  nonlinear=1.0008e+08  vec_reduce=7.2000e+05
+[ops] Adam per element (OC-8, D18): m 2mul+1add; v 3mul+1add (g^2 counted); finalize 1mul+2add+1div+1nonlinear -> (6, 4, 1, 1) (v1.1's 5mul+3add was self-contradictory and omitted the square)
+[ops] Adam per window (OC-8) x469: ew_mul=6.5106e+08 ew_add=4.3404e+08 div=1.0851e+08 nonlinear=1.0851e+08
+[ops] grad-norm reporting per window (OC-9) x469: ew_mul=1.0851e+08 vec_reduce=13132 (one per tensor, 28/window) nonlinear=1.3132e+04
+[ops] lookahead extension (D16): 1876 layer-1-only forward cells = 1.3903e+08 MAC-equiv (0.160% of run total)
+[ops] 8 validation passes (forward mm only) = 9.5003e+09 MAC-equivalents (+ softmax/loss canonical ops per position, argmax reduce per position)
+[egc] K=96: ring depth D=124 slots, slot=12826 B (cell 9218 + head outputs 3608), ring bytes=1590424 (1.517 MiB)
+[egc] K=32: ring depth D=60 slots, slot=12826 B (cell 9218 + head outputs 3608), ring bytes=769560 (0.734 MiB)
+[mem] BPTT per-step cache = step record 12826 + V2/V24 detached targets 2048 = 14874 B (total unchanged; decomposition restated)
+[mem] BPTT window T_w=256: activation cache ~14874 B/step -> 3.63 MiB
+[egc] VP pin subsets (per event, channel-specific): L1=459776 B (4 stores), L2=1310720 B (10), CE=1246208 B (10); full 14-store generation = 1641472 B = 1.565 MiB
+[egc] VP live-version cap-based bound (caps 32/32/32): L1=14712832 L2=41943040 CE=39878656 -> total 96534528 B = 92.0625 MiB (replaces v1.1's 51.7 MiB; live params already counted in E.1)
+[egc] per-store maxima: token heads/C 32 gens, U1 96, U2/W2 64 each -> sum 102858752 B = 98.0938 MiB (loose by 6324224 B = 6.0312 MiB token-head pair coupling)
+[egc] deadline-aware bound (Delta<=16, CE queue <= 16 pending): 76595200 B = 73.0469 MiB; the cap-based bound stays the declared one (deadline distribution is an unresolved default, O-1)
+[egc] per-event MAC-equiv at K=96: VP L1=15819008 L2=36282368 CE=36266240; A L1=22942080 L2=52850688 CE=52826496 (A adds span recompute + forward head)
+[egc]   head backward per event: token head 16640 (adjoint matvec 8320 + outer product 8320); 128-wide head 32768 (16384 + 16384); A forward head adds gemv 8320 (token) / 16384 (128-wide)
+[egc]   VP elementwise per event (ew_add / rank1_add): L1 147586 / 7123072; L2 295168 / 16568320; CE 295042 / 16560256 (ew_mul = chain only: 147456 L1, 294912 L2/CE); A adds the span-recompute elementwise ops (per cell L1 1280/640/256/384 ew_add/ew_mul/div/nonlinear; both layers double them) and the forward-head ops (bias ew_add; CE softmax 65 ew_add + 65 nonlinear + 65 div + 2 vec_reduce)
+[egc] sparse-Adam affected elements per applied event (D17, OC-8 rates 6mul+4add+1div+1nonlinear per element): L1=82881 L2=189696 CE=181569
+[mem] per-event unique record <= ~4104 B (+ one full 12826 B slot copy only if copy-on-evict ever fires; expected zero); thresholds/histograms/stability < 10 KB (fixed arrays)
+ALL ASSERTIONS PASSED

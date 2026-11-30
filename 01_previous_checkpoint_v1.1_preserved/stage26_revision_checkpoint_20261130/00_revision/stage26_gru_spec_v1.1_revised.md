@@ -1,0 +1,1209 @@
+# Stage 2.6 — GRU Architecture Specification and Derivative Plan
+
+| Field | Value |
+|---|---|
+| Document | `stage26_gru_spec.md`, version 1.1, 2026-11-30 |
+| Status | **DRAFT — revision 1.1, returned for review.** Supersedes v1.0 as the review candidate. Implementation not started. No Stage 2.6 experiment code exists. No runs have been launched. The only artifact executed during this revision is the arithmetic verifier of Appendix B, which contains no learning code. |
+| Scope | Items A–G of master context §42. Copy-64 first (master §36). NTP and Shakespeare deferred (§H). |
+| Revision inputs | v1.0; the ChatGPT review corrections (`03_review/STAGE26_REVIEW_CORRECTIONS_REQUIRED.md`, items 1–8); the Stage 2.6 restart bundle (authoritative handoff); and the project-owner instruction of 2026-11-30: Stage 2.5.2 file recovery is abandoned, source-unavailable decisions remain explicitly unresolved, no historical behavior may be invented. |
+| Compliance | No benchmark, mask, metric, seed, or budget change. Every estimate is labeled ESTIMATE. No laptop-hardware claim is made. No learning-capability claim is made anywhere in this document. **No equivalence, continuity, or parity claim to Stage 2.5.2 behavior is made anywhere in this document; every such question is marked UNVERIFIABLE or UNRESOLVED (§0.4).** |
+
+**How to read this document.** Sections §A–§G correspond one-to-one to the required deliverable items A–G in master §42. Section §0 lists the decisions locked for implementation, the open items — now separated into pilot-critical and EGC-only groups with their UNRESOLVED status — and the provenance statement §0.4 on source unavailability. Equation numbers are referenced throughout. The verification script whose output backs every number is listed in Appendix B and exists at `scripts/verify_stage26_counts.py`. Revision markers "v1.1" flag the sections changed in response to the review; the full map is in the companion change log.
+
+---
+
+## §0 Locked decisions and open items
+
+### §0.1 Locked decisions
+
+These are locked for implementation unless the review overturns them. Each is stated so that overturning it has a well-defined effect.
+
+| ID | Decision | Value |
+|---|---|---|
+| D1 | GRU cell convention | Exactly the master §24 candidate: reset applied to $h_{t-1}$ **before** the recurrent matrix ($U_n(r_t \odot h_{t-1})$); $z_t$ gates the **previous** state ($z_t = 1$ means keep $h_{t-1}$); candidate activation $\tanh$. See (A.1)–(A.4). |
+| D2 | Bias convention | One joint bias vector per gate (applied once to the summed input + recurrent preactivation). No separate recurrent biases. Parameter count in §A.6 is conditional on this. |
+| D3 | Matrix orientation | Column-vector mathematics: $W_g \in \mathbb{R}^{H \times I}$, $U_g \in \mathbb{R}^{H \times H}$, preactivation $= W_g a_t + U_g h_{t-1} + b_g$. A row-batched NumPy layout is permitted only if it passes the forward-equivalence test (§F.1). |
+| D4 | Stack | Layer 1 input $a^{(1)}_t = x_t$ (one-hot, 65). Layer 2 input $a^{(2)}_t = h^{(1)}_t$. No layer normalization, no dropout, no other additions (master §40). |
+| D5 | Heads | Five heads unchanged from Stage 2.5.2 semantics: V1, V14, V2, V24, C. Token-space outputs stay 65 wide (IDs 0–8 used on Copy-64; 9–64 inactive) to preserve metric definitions and chance references. |
+| D6 | Losses | Masked $\tfrac12\lVert\cdot\rVert^2$ regression for V1/V14/V2/V24; masked cross-entropy (nats) for C; $\lambda_{\text{aux}} = 1.0$; all targets are stop-gradient constants, $\mathrm{sg}[\cdot]$. |
+| D7 | Aux-head mask on Copy-64 | Default: the same answer-block mask as C for all five heads (rationale in §B.4; open item O-3). |
+| D8 | BPTT boundary | Frozen-leaf TBPTT, window $T_w = 256$, windows tile the stream at offsets that are multiples of $T_w$; one optimizer step per window; **no** gradient term crosses a boundary. **Continuity with the Stage 2.5.2 carry-correction objective is UNVERIFIABLE (§0.4, O-8): frozen-leaf is adopted as a new declared objective and requires explicit project-owner approval before implementation.** Exact window/update timeline: §C.5a. |
+| D9 | EGC local objective | $K$-step frozen-record surrogate under the v1.1 definition of §D.2 (recomputed span, one scalar objective, two evaluation points). Recommended $K = 96$ — it reaches the write cell with margin $31$ over $K_{\min} = 65$ (§D.7); inherited-style $K = 32$ retained as the documented diagnostic that structurally cannot train write cells (open item O-11). |
+| D10 | Event timing | Inherent target delay $d \in \{1, 4\}$ per channel; additional randomized deadline delay $\Delta \sim \text{Uniform}\{1,\dots,16\}$; per-queue pending cap 32; overflow drops the new event, counted (open item O-1). |
+| D11 | Versioning | EGC-VP pins the 14 chain-read stores of §D.6 and evaluates the **exact emission-point gradient** of the §D.2 surrogate via the recorded-activation fast path. EGC-A evaluates the **exact application-point gradient of the same surrogate** via full span recompute (review-sanctioned option). The variants differ in evaluation point and in every matrix read; they are not quietly equivalent. What the *old* Stage 2.5.2 EGC-A computed remains UNVERIFIABLE (O-9, §0.4). |
+| D12 | Optimizer | Adam ($\beta_1=0.9$, $\beta_2=0.999$, $\varepsilon=10^{-8}$), $\mathrm{lr}=10^{-3}$, identical for all three systems; EGC delayed updates enter Adam at application time with sparse-step semantics (D17) (§D.9; open item O-2). |
+| D13 | Initialization | Xavier-uniform for all matrices; $b_z = +1.0$, $b_r = b_n = 0$, head biases $0$; locked RNG draw order (§G.4; open item O-10). |
+| D14 | Numerical guards | No gradient clipping by default. EGC discards (and counts) events with non-finite chain gradients or chain $\ell_2$ norm $> 10^{12}$. BPTT skips (and counts) windows with non-finite loss or gradient. All counters surface in run JSON. |
+| D15 | Numerics and streams | float64 everywhere; single-threaded BLAS; dense one-hot matvecs (no embedding-slice shortcut, for op-accounting comparability); training stream from `Generator(PCG64(1000+seed))`, validation stream fixed from `Generator(PCG64(12345))` (open items O-5, O-7). |
+| D16 | Lookahead targets and stream length | Window $j$'s aux targets at $t + d$ beyond the window's right edge are produced by a 4-cell **layer-1-only** forward extension under the same parameters $\theta_j$; the extension's applications are discarded and re-processed by the next window. Training stream length = budget + 4 = 120,004 tokens; exactly 120,000 tokens are trained (§C.5a). |
+| D17 | Sparse Adam application | An EGC event's Adam step includes exactly the parameters on that event's gradient path (§D.4 table); every other parameter, and its Adam moments, is untouched by that step (§D.9). |
+
+### §0.2 Open items
+
+**Status after this revision.** The Stage 2.5.2 implementation source is unavailable and its recovery was abandoned by owner decision (2026-11-30; §0.4). Every item below that would originally have been closed by transcribing that source is **UNRESOLVED — owner decision required**; its declared default is a NEW Stage 2.6 design choice, not a transcription, and no equivalence to Stage 2.5.2 behavior is claimed for it. Pilot-critical and EGC-only items are separated, per review correction 8.
+
+**Pilot-critical (BPTT) items — must be settled (by owner confirmation of the default or an alternative) before implementation:**
+
+| ID | Item | Declared default (new choice) | Status / what closes it |
+|---|---|---|---|
+| O-4 | Old BPTT window alignment (arbitrary tiling vs episode-aligned) | D8: arbitrary tiling at multiples of $T_w$ | UNRESOLVED — continuity UNVERIFIABLE; owner confirms default or selects episode-aligned |
+| O-5 | Validation-state policy on Copy-64 (fresh state per episode vs continuous) | §G.4: fresh zero state per validation episode | UNRESOLVED; owner confirms default |
+| O-7 | Validation-stream seeding (fixed vs per-training-seed) | D15: fixed seed 12345 for all runs | UNRESOLVED; owner confirms default |
+| O-10 | $b_z = +1.0$ initialization (keep-gate bias) | D13: $b_z = +1$; trade-off stated in §G.4 | UNRESOLVED; owner confirms default or prefers all-zero biases |
+| O-12 | Gradient clipping policy | D14: no clipping; discard/count guards only | UNRESOLVED; owner confirms default or mandates clipping (then it must be identical across all three systems and documented) |
+| O-8 | Boundary objective: this spec's pure frozen-leaf TBPTT vs the old Stage 2.5.2 carry-correction TBPTT (which, per master §16, included carry-gradient terms with emission-time snapshots) | Frozen-leaf TBPTT adopted as a **new declared objective** (§C.5, §C.5a); no carry-gradient terms | **UNVERIFIABLE continuity — explicit owner approval of the changed objective required before implementation** (§G.5 precondition 2) |
+
+**EGC-only items — do not gate the BPTT pilot; must be settled before EGC implementation and the equal-budget comparison:**
+
+| ID | Item | Declared default (new choice) | Status / what closes it |
+|---|---|---|---|
+| O-1 | Semantics and parameters of the old event machinery: meaning of $K_c$, $K_{\max}$, queue caps, deadline distribution | D10 values used as declared defaults | UNRESOLVED — continuity UNVERIFIABLE; owner confirms defaults or supplies the old semantics |
+| O-2 | Optimizer parity: did old BPTT and old EGC use the same optimizer and lr? How were EGC delayed updates optimized? | D12/D17: Adam for all three; application-time sparse steps | UNRESOLVED; owner confirms; no parity claim is made |
+| O-3 | Aux-head masking and weighting on Copy-64 in the old implementation | D7: answer-block mask for all heads, $\lambda_{\text{aux}}=1$ | UNRESOLVED; owner confirms default with its §B.4 rationale |
+| O-6 | Old adaptive-threshold / histogram / stability-statistics formulas | §D.8 fixes only the data structures (fixed arrays); formulas deferred to implementation | UNRESOLVED; formulas will be declared anew at implementation stage (they cannot be "transcribed") |
+| O-9 | EGC-A semantics: old EGC-A may have been a hybrid (emission-time residual + current-weight backbone) | New definition adopted per the review-sanctioned option: exact application-point gradient of the §D.2 scalar surrogate (§D.6) | Historical continuity **UNVERIFIABLE**; the new definition stands as declared; owner confirmation requested |
+| O-11 | $K$ for the main comparison | D9: $K = 96$ (margin $31$ over $K_{\min}=65$); $K = 32$ kept as the documented diagnostic that cannot train write cells | UNRESOLVED; owner decision; §E numbers are given for both |
+
+**Resolved by this revision (no longer open):** the EGC objective contradiction (review 3 → §D.2/§D.6), the Copy-64 credit-span indexing (review 2 → §D.7), the reset-gate $K{=}1$ derivatives (review 1 → §D.3), the window/update timeline (review 5 → §C.5a), the pilot-gate taxonomy (review 6 → §G.5), and operation-accounting completeness (review 7 → §E.3 and Appendix B).
+
+### §0.3 Explicitly uncertain mathematical areas
+
+1. **Chain-norm stability at $K=96$.** The old diagnostic (master §21) measured V24 chain norms up to $5.54 \times 10^{38}$ at $K=32$-class mechanics. Longer chains multiply more one-step Jacobians, so norm explosion is expected to be at least as severe. The only mitigation in this spec is discard-and-count (D14), which preserves mathematical honesty but may leave EGC with very few applied events. No fix that alters the declared local objective is proposed at spec stage.
+2. **Whether the answer-block aux mask starves EGC of events** (D7 + O-3). With the default mask, EGC events exist only at the 64 answer positions per episode — of which the offset-128 position has a cross-episode target (§D.7) and its chain cannot train any write.
+3. **Adam with delayed, sparse gradients** (D12, D17 + O-2): Adam moments at application time do not reflect emission-time gradient statistics, and sparse stepping means each parameter's moment update cadence is event-class-dependent. This is declared semantics, not an exactness claim.
+4. **Reconstruction of the old carry-correction objective** (O-8): **UNVERIFIABLE.** The master context describes its properties (§16) but not its equations; the original source is unavailable and recovery was abandoned by owner decision (2026-11-30). It cannot be reconstructed, and this spec does not attempt to.
+
+### §0.4 Source unavailability and provenance statement (v1.1)
+
+1. The Stage 2.5.2 implementation bundle (`egc_nn252.py`, `test_stage252.py`, `run_stage252.py`, `aggregate_stage252.py`) is not present in the restart bundle; the historical archive `01_project_archive/stage25_project_files_original.zip` contains Stage 2.5 and Stage 2.5.1 files only (126 entries verified). Recovery was **abandoned by owner decision (2026-11-30)**, and no search was performed in this revision, per the owner's explicit instruction.
+2. All statements about Stage 2.5.2 behavior in this document come from the bundle's recovery summary (`MASTER_PROJECT_CONTEXT.md`) and review notes. They are historical context, not verified source, and they are not inherited as design authority.
+3. Every design element that v1.0 would have transcribed from Stage 2.5.2 source is now either (i) a **declared NEW choice** (the defaults of §0.2) or (ii) **UNRESOLVED**. No equivalence, continuity, or parity claim to Stage 2.5.2 behavior is made anywhere in this document.
+4. Specifically **UNVERIFIABLE**: equivalence of frozen-leaf TBPTT to the Stage 2.5.2 carry-correction TBPTT (O-8); continuity of the event-machinery parameters (O-1); continuity of the optimizer/masking/alignment/validation/seeding/clipping semantics (O-2 … O-7, O-10, O-12); continuity of the v1.1 EGC-A/VP definitions with whatever the old implementations computed (O-9, O-11).
+5. The memo-072 claims (34 tests registered/executed/passed, 24 equal-budget runs, frozen SHA prefix `d778a4cd93159f37`) and the 600k diagnostic (SHA prefix `7d16982846dcc7b9`, not part of the frozen baseline) remain historical context only. Nothing in this revision re-verifies, inherits, or merges them.
+
+---
+
+## §A Exact architecture
+
+### §A.1 Notation
+
+- Layers $\ell \in \{1, 2\}$; hidden dimension $H = 128$ for both layers.
+- $x_t \in \{0,1\}^{65}$: one-hot input token at stream position $t$. Copy-64 uses IDs 0–7 (content), 8 (delimiter); IDs 9–64 exist in the matrices but never receive a target.
+- $a^{(1)}_t = x_t \in \mathbb{R}^{65}$; $a^{(2)}_t = h^{(1)}_t \in \mathbb{R}^{128}$.
+- $r_t, z_t, n_t, h_t \in \mathbb{R}^{128}$ per layer; $s^{r}_t, s^{z}_t, s^{n}_t$ are the corresponding gate/candidate preactivations.
+- $\odot$: elementwise product. $\sigma$: logistic function. $\mathrm{sg}[\cdot]$: stop-gradient (constant).
+- All vectors are column vectors in the mathematics. Matrices are stored with shape `(rows = output dim, cols = input dim)`; preactivations are $W a + U h + b$.
+- dtype: float64 throughout (D15). float32 is deferred; float64 also keeps finite-difference checks clean.
+
+### §A.2 Locked GRU cell (D1, D2)
+
+For each layer $\ell$, with layer input $a^{(\ell)}_t$ and previous state $h^{(\ell)}_{t-1}$:
+
+$$
+s^{r,\ell}_t = W^{(\ell)}_r a^{(\ell)}_t + U^{(\ell)}_r h^{(\ell)}_{t-1} + b^{(\ell)}_r, \qquad
+r^{(\ell)}_t = \sigma(s^{r,\ell}_t) \tag{A.1}
+$$
+
+$$
+s^{z,\ell}_t = W^{(\ell)}_z a^{(\ell)}_t + U^{(\ell)}_z h^{(\ell)}_{t-1} + b^{(\ell)}_z, \qquad
+z^{(\ell)}_t = \sigma(s^{z,\ell}_t) \tag{A.2}
+$$
+
+$$
+s^{n,\ell}_t = W^{(\ell)}_n a^{(\ell)}_t + U^{(\ell)}_n \bigl(r^{(\ell)}_t \odot h^{(\ell)}_{t-1}\bigr) + b^{(\ell)}_n, \qquad
+n^{(\ell)}_t = \tanh(s^{n,\ell}_t) \tag{A.3}
+$$
+
+$$
+h^{(\ell)}_t = \bigl(1 - z^{(\ell)}_t\bigr) \odot n^{(\ell)}_t \;+\; z^{(\ell)}_t \odot h^{(\ell)}_{t-1} \tag{A.4}
+$$
+
+Explicit answers to the master §24 checklist:
+
+- **Reset gate convention:** reset is applied to $h_{t-1}$ **before** the recurrent matrix (reset-before / candidate in master §24). Locking this matters because the reset-after convention produces different derivatives through $U_n$.
+- **Update gate convention:** $z_t$ multiplies $h_{t-1}$ (keep gate); $1 - z_t$ multiplies the candidate. $z_t = 1$ means full carry.
+- **Candidate activation:** $\tanh$.
+- **Bias arrangement:** one joint bias per gate (D2). Not per-branch.
+- **Matrix orientation:** $W \in \mathbb{R}^{H \times I}$, $U \in \mathbb{R}^{H \times H}$; column-vector math (D3).
+- **Input and recurrent dimensions:** layer 1: $I_1 = 65$, $H = 128$. Layer 2: $I_2 = 128$, $H = 128$.
+- **Hidden state dimensions:** 128 per layer, both layers.
+- **Reset before or after the recurrent matrix:** before (inside the $U_n$ argument).
+- **Recurrent biases separate:** no (D2).
+- **Exact parameter count:** 231,363 (§A.6, script-verified).
+
+Initial hidden states: $h^{(1)}_{-1} = h^{(2)}_{-1} = 0$ at stream start and at each validation episode (D15, O-5).
+
+### §A.3 Output prediction heads (D5)
+
+| Head | Source state | Prediction | Output dim | Target | Queue |
+|---|---|---|---:|---|---|
+| V1 | $h^{(1)}_t$ | $p_{1,t} = V_1 h^{(1)}_t + b_{V_1}$ | 65 | $\mathrm{onehot}_{65}(x_{t+1})$ | L1 |
+| V14 | $h^{(1)}_t$ | $p_{14,t} = V_{14} h^{(1)}_t + b_{V_{14}}$ | 65 | $\mathrm{onehot}_{65}(x_{t+4})$ | L1 |
+| V2 | $h^{(2)}_t$ | $p_{2,t} = V_2 h^{(2)}_t + b_{V_2}$ | 128 | $\mathrm{sg}\bigl[h^{(1)}_{t+1}\bigr]$ | L2 |
+| V24 | $h^{(2)}_t$ | $p_{24,t} = V_{24} h^{(2)}_t + b_{V_{24}}$ | 128 | $\mathrm{sg}\bigl[h^{(1)}_{t+4}\bigr]$ | L2 |
+| C | $h^{(2)}_t$ | $q_t = \mathrm{softmax}(C h^{(2)}_t + b_C)$ | 65 | $x_{t+1}$ (class ID) | CE |
+
+The 65-wide token heads are retained deliberately: `acc65`, the uniform-65 chance reference, and the head shapes then match Stage 2.5.2 definitions exactly, and the same matrices transfer to NTP (65 classes) and Shakespeare policy A (62 active + headroom) later without reshaping. The cost of the 56 unused rows is negligible.
+
+### §A.4 Complete parameter list
+
+28 tensors. Shapes are `(rows, cols)`.
+
+| Group | Tensors | Shape(s) | Scalars |
+|---|---|---|---:|
+| Layer 1 | $W^{(1)}_r, W^{(1)}_z, W^{(1)}_n$ | 3 × (128, 65) | 24,960 |
+| Layer 1 | $U^{(1)}_r, U^{(1)}_z, U^{(1)}_n$ | 3 × (128, 128) | 49,152 |
+| Layer 1 | $b^{(1)}_r, b^{(1)}_z, b^{(1)}_n$ | 3 × (128,) | 384 |
+| Layer 2 | $W^{(2)}_r, W^{(2)}_z, W^{(2)}_n$ | 3 × (128, 128) | 49,152 |
+| Layer 2 | $U^{(2)}_r, U^{(2)}_z, U^{(2)}_n$ | 3 × (128, 128) | 49,152 |
+| Layer 2 | $b^{(2)}_r, b^{(2)}_z, b^{(2)}_n$ | 3 × (128,) | 384 |
+| Heads | $V_1, V_{14}$ | 2 × (65, 128) | 16,640 |
+| Heads | $b_{V_1}, b_{V_{14}}$ | 2 × (65,) | 130 |
+| Heads | $V_2, V_{24}$ | 2 × (128, 128) | 32,768 |
+| Heads | $b_{V_2}, b_{V_{24}}$ | 2 × (128,) | 256 |
+| Heads | $C$ | (65, 128) | 8,320 |
+| Heads | $b_C$ | (65,) | 65 |
+| **Total** | **28 tensors** | | **231,363** |
+
+Subtotals: GRU backbone 173,184; heads 58,179.
+
+### §A.5 Parameter count, independently checked
+
+Closed form, joint-bias convention (D2):
+
+$$
+N_{\text{GRU}} = 3(HI_1 + H^2 + H) + 3(HI_2 + H^2 + H) = 74{,}496 + 98{,}688 = 173{,}184
+$$
+
+$$
+N_{\text{heads}} = 3 \cdot (65 \cdot 128 + 65) + 2 \cdot (128 \cdot 128 + 128) = 25{,}155 + 33{,}024 = 58{,}179
+$$
+
+$$
+N_{\text{total}} = 231{,}363
+$$
+
+This matches the master §25 preliminary count. It was verified independently by building the tensor inventory in `scripts/verify_stage26_counts.py` (Appendix B), which asserts each subtotal and the total. **Parameter matching (master §23) applies among the three Stage 2.6 systems, which share this exact architecture and count; the GRU is deliberately not forced to the old tanh architecture's 115,907 parameters, and 231,363 is the reported exact number.** Conditional notes: (i) the count assumes the joint-bias convention — separate input/recurrent biases would add $3H = 384$ per layer and require recounting; (ii) if the reviewer changes the head set, §A.4 must be regenerated and re-verified before implementation.
+
+---
+
+## §B Forward derivation
+
+### §B.1 Layer 1 (per stream position $t$)
+
+Input $a^{(1)}_t = x_t \in \mathbb{R}^{65}$; carry $h^{(1)}_{t-1} \in \mathbb{R}^{128}$.
+
+| Step | Equation | Shapes |
+|---|---|---|
+| reset preactivation | $s^{r,1}_t = W^{(1)}_r x_t + U^{(1)}_r h^{(1)}_{t-1} + b^{(1)}_r$ | (128,65)(65,) + (128,128)(128,) + (128,) → (128,) |
+| reset gate | $r^{(1)}_t = \sigma(s^{r,1}_t)$ | (128,) |
+| update preactivation/gate | $s^{z,1}_t = W^{(1)}_z x_t + U^{(1)}_z h^{(1)}_{t-1} + b^{(1)}_z$; $z^{(1)}_t = \sigma(s^{z,1}_t)$ | (128,) |
+| candidate preactivation | $s^{n,1}_t = W^{(1)}_n x_t + U^{(1)}_n (r^{(1)}_t \odot h^{(1)}_{t-1}) + b^{(1)}_n$ | (128,) |
+| candidate | $n^{(1)}_t = \tanh(s^{n,1}_t)$ | (128,) |
+| state update | $h^{(1)}_t = (1 - z^{(1)}_t) \odot n^{(1)}_t + z^{(1)}_t \odot h^{(1)}_{t-1}$ | (128,) |
+
+### §B.2 Layer 2
+
+Input $a^{(2)}_t = h^{(1)}_t \in \mathbb{R}^{128}$; carry $h^{(2)}_{t-1} \in \mathbb{R}^{128}$. Identical cell equations (A.1)–(A.4) with layer-2 parameters. There are no other cross-layer connections: layer 2 sees layer 1 only through $a^{(2)}_t = h^{(1)}_t$ at the same position $t$.
+
+### §B.3 Heads
+
+Computed exactly as in §A.3, at every position (training-time evaluation of the head values is position-independent; the **losses** are masked, §B.4).
+
+### §B.4 Losses and masks on Copy-64 (D5, D6, D7)
+
+Episode structure (unchanged from master §14): content = episode offsets 0–63 (symbols uniform from {0…7}), delimiter = offset 64 (ID 8), answer block = offsets 65–128 (repeats the content). Episodes are concatenated into one continuous token stream.
+
+$$
+m_t = \begin{cases} 1 & (t \bmod 129) \ge 65 \\ 0 & \text{otherwise} \end{cases} \tag{B.5}
+$$
+
+Per-position losses (all times in the stream; $d \in \{1,4\}$):
+
+$$
+L_C(t) = m_t \cdot \bigl(-\log q_t[x_{t+1}]\bigr) \tag{B.6}
+$$
+
+$$
+L_{V1}(t) = m_t \cdot \tfrac12 \bigl\lVert \mathrm{onehot}_{65}(x_{t+1}) - p_{1,t} \bigr\rVert^2, \qquad
+L_{V14}(t) = m_t \cdot \tfrac12 \bigl\lVert \mathrm{onehot}_{65}(x_{t+4}) - p_{14,t} \bigr\rVert^2 \tag{B.7}
+$$
+
+$$
+L_{V2}(t) = m_t \cdot \tfrac12 \bigl\lVert \mathrm{sg}\bigl[h^{(1)}_{t+1}\bigr] - p_{2,t} \bigr\rVert^2, \qquad
+L_{V24}(t) = m_t \cdot \tfrac12 \bigl\lVert \mathrm{sg}\bigl[h^{(1)}_{t+4}\bigr] - p_{24,t} \bigr\rVert^2 \tag{B.8}
+$$
+
+$$
+L = \sum_t \Bigl[ L_C(t) + \lambda_{\text{aux}} \bigl( L_{V1}(t) + L_{V14}(t) + L_{V2}(t) + L_{V24}(t) \bigr) \Bigr], \qquad \lambda_{\text{aux}} = 1.0 \tag{B.9}
+$$
+
+Declared decisions and their consequences:
+
+1. **Targets are stop-gradient constants** (D6). In particular the V2/V24 targets are recorded layer-1 states, detached. No gradient flows through any target. The finite-difference protocol of §F.2 is built to match exactly this convention.
+2. **Aux heads use the answer-block mask** (D7). Rationale: during the content block the next content symbol is genuinely random, so unmasked aux losses inject irreducible noise into both BPTT gradients and EGC error statistics; with the answer-block mask, every aux error is memory-attributable, which matches the EGC causal-event philosophy (events should signal memory failures, not coin flips). Consequence: EGC events can only be emitted at answer positions. Open item O-3 (old policy UNVERIFIABLE; default stands as a new declared choice).
+3. **Boundary quirk preserved and now precisely indexed (v1.1):** at the last answer position of an episode (offset 128), the targets $x_{t+1}$, $h^{(1)}_{t+1}$ refer to the next episode's first token — genuinely unpredictable, and the scored position at offset 128 has **no corresponding write inside the same episode** (full indexing in §D.7). This is 1 of the 64 scored positions per episode and is part of the frozen task definition; the mask is **not** altered (master §40).
+4. The training forward pass is window-local under the §C.5a timeline; the validation protocol uses fresh states per episode (§G.4, O-5).
+
+### §B.5 Tensor inventory per step (shapes)
+
+| Tensor | Shape | Tensor | Shape |
+|---|---|---|---|
+| $x_t$ | (65,) | $h^{(2)}_{t-1}$ | (128,) |
+| $s^{r,1}_t, s^{z,1}_t, s^{n,1}_t$ | (128,) each | $s^{r,2}_t, s^{z,2}_t, s^{n,2}_t$ | (128,) each |
+| $r^{(1)}_t, z^{(1)}_t, n^{(1)}_t, h^{(1)}_t$ | (128,) each | $r^{(2)}_t, z^{(2)}_t, n^{(2)}_t, h^{(2)}_t$ | (128,) each |
+| $p_{1,t}, p_{14,t}, q_t$ | (65,) each | $p_{2,t}, p_{24,t}$ | (128,) each |
+
+Loss scalars: $L_C, L_{V1}, L_{V14}, L_{V2}, L_{V24} \in \mathbb{R}$.
+
+### §B.6 Aggregation conventions
+
+- The forward pass is **window-local** (§C.5a): each window's forward runs under that window's parameters from the frozen carry-in, and lookahead targets beyond the window's right edge are produced by the declared 4-cell layer-1-only extension under the same parameters (D16). Therefore aux targets at $t+d$ are always available as frozen constants, including across window edges; no loss term is dropped at window edges. (v1.0's "continuous forward pass" phrasing is retired — with per-window parameter updates it was underspecified; the exact timeline is §C.5a.)
+- C head softmax is computed at every position; its CE term contributes only where $m_t = 1$. Aux regression values are computed at every position and multiplied by $m_t$ (compute-all, mask-after). This convention is declared so that operation counters are well-defined (§E.3).
+
+---
+## §C BPTT derivation
+
+### §C.1 One-step cell Jacobian
+
+From (A.4), $h_t$ depends on $h_{t-1}$ through four paths (direct carry; through $n_t$; through $z_t$; through $r_t$). With $J_t := \dfrac{\partial h_t}{\partial h_{t-1}}$:
+
+$$
+\boxed{\;
+\begin{aligned}
+J_t ={}& \mathrm{diag}(z_t)
++ \mathrm{diag}(1 - z_t)\,\mathrm{diag}(1 - n_t^2)\, U_n\, \mathrm{diag}(r_t) \\
+&+ \mathrm{diag}\bigl(z_t (1 - z_t)\bigr)\, \mathrm{diag}(h_{t-1} - n_t)\, U_z \\
+&+ \mathrm{diag}(1 - z_t)\,\mathrm{diag}(1 - n_t^2)\, U_n\, \mathrm{diag}(h_{t-1})\, \mathrm{diag}\bigl(r_t (1 - r_t)\bigr)\, U_r
+\end{aligned}
+\;}
+\tag{C.1}
+$$
+
+Term-by-term derivation (all per layer; layer indices dropped for readability):
+
+- **Direct:** $h_t = (1 - z_t) \odot n_t + z_t \odot h_{t-1}$ → $\partial h_t / \partial h_{t-1} \supset \mathrm{diag}(z_t)$.
+- **Through $n$:** $s^n_t = \cdots + U_n (r_t \odot h_{t-1})$ → $\partial s^n_t / \partial h_{t-1} = U_n \mathrm{diag}(r_t)$; then $\mathrm{diag}(1 - n_t^2)$ and $\mathrm{diag}(1 - z_t)$.
+- **Through $z$:** $s^z_t = \cdots + U_z h_{t-1}$ → $\partial s^z_t / \partial h_{t-1} = U_z$; $\partial z_t / \partial s^z_t = \mathrm{diag}(z_t(1-z_t))$; $\partial h_t / \partial z_t = \mathrm{diag}(h_{t-1} - n_t)$ (from $h_t = n_t + z_t \odot (h_{t-1} - n_t)$).
+- **Through $r$:** $s^r_t = \cdots + U_r h_{t-1}$ → $\partial r_t / \partial h_{t-1} = \mathrm{diag}(r_t(1-r_t)) U_r$; $\partial s^n_t / \partial r_t = U_n \mathrm{diag}(h_{t-1})$; then as through $n$.
+
+### §C.2 Adjoint recursion (full cell backward)
+
+Let $g_t := \partial L / \partial h_t$ (total upstream adjoint at position $t$). Define the three gate adjoints:
+
+$$
+\bar g^{n}_t = (1 - z_t) \odot (1 - n_t^2) \odot g_t \tag{C.2}
+$$
+
+$$
+\bar g^{z}_t = (h_{t-1} - n_t) \odot z_t (1 - z_t) \odot g_t \tag{C.3}
+$$
+
+$$
+\bar g^{r}_t = r_t (1 - r_t) \odot h_{t-1} \odot \bigl( U_n^T \bar g^{n}_t \bigr) \tag{C.4}
+$$
+
+Then the carried adjoint and the input adjoint are:
+
+$$
+\frac{\partial L}{\partial h_{t-1}} \;{+}{=}\; z_t \odot g_t \;+\; U_n^T \bigl( r_t \odot \bar g^{n}_t \bigr) \;+\; U_z^T \bar g^{z}_t \;+\; U_r^T \bar g^{r}_t \tag{C.5}
+$$
+
+$$
+\frac{\partial L}{\partial a_t} \;{=}\; W_r^T \bar g^{r}_t + W_z^T \bar g^{z}_t + W_n^T \bar g^{n}_t \tag{C.6}
+$$
+
+Parameter gradients per step (accumulated over the window):
+
+$$
+\nabla_{W_n} \;{+}{=}\; \bar g^{n}_t a_t^T, \quad
+\nabla_{U_n} \;{+}{=}\; \bar g^{n}_t \bigl(r_t \odot h_{t-1}\bigr)^T, \quad
+\nabla_{b_n} \;{+}{=}\; \bar g^{n}_t \tag{C.7}
+$$
+
+$$
+\nabla_{W_z} \;{+}{=}\; \bar g^{z}_t a_t^T, \quad
+\nabla_{U_z} \;{+}{=}\; \bar g^{z}_t h_{t-1}^T, \quad
+\nabla_{b_z} \;{+}{=}\; \bar g^{z}_t \tag{C.8}
+$$
+
+$$
+\nabla_{W_r} \;{+}{=}\; \bar g^{r}_t a_t^T, \quad
+\nabla_{U_r} \;{+}{=}\; \bar g^{r}_t h_{t-1}^T, \quad
+\nabla_{b_r} \;{+}{=}\; \bar g^{r}_t \tag{C.9}
+$$
+
+Sign-consistency spot check for (C.3): if $h_{t-1,i} > n_{t,i}$, increasing $z_{t,i}$ pulls $h_{t,i}$ toward the carried value, so $\partial h_{t,i} / \partial z_{t,i} > 0$; (C.3) has exactly this sign.
+
+### §C.3 Head gradients
+
+Classifier (CE, masked):
+
+$$
+\frac{\partial L_C(t)}{\partial (C h^{(2)}_t + b_C)} = m_t \bigl( q_t - \mathrm{onehot}_{65}(x_{t+1}) \bigr) \equiv \delta^C_t
+$$
+
+$$
+\nabla_C \;{+}{=}\; \delta^C_t \bigl(h^{(2)}_t\bigr)^T, \qquad
+\nabla_{b_C} \;{+}{=}\; \delta^C_t, \qquad
+g^{(2),C}_t = C^T \delta^C_t
+$$
+
+Regression heads (masked squared error, residual $\rho_{c,t} := p_{c,t} - y_{c,t}$):
+
+$$
+\nabla_{V_c} \;{+}{=}\; m_t \, \rho_{c,t}\, \bigl(\text{source}_c\bigr)^T, \qquad
+\nabla_{b_{V_c}} \;{+}{=}\; m_t \, \rho_{c,t}, \qquad
+g^{\text{head}}_{c,t} = V_c^T \bigl( m_t \rho_{c,t} \bigr)
+$$
+
+where $\text{source}_c = h^{(1)}_t$ for $c \in \{1, 14\}$ (delta enters $g^{(1)}_t$) and $h^{(2)}_t$ for $c \in \{2, 24\}$ (delta enters $g^{(2)}_t$). Targets are constants (D6), so no gradient flows into any target position.
+
+### §C.4 Two-layer backward ordering and cross-layer propagation
+
+Within a window, process positions in **descending** order $\tau = T_{\text{end}} \to T_{\text{start}}$; maintain running adjoints $g^{(1)}, g^{(2)}$ (vectors) and gradient accumulators:
+
+1. **Seed step (at position $\tau$):** add head deltas: $g^{(1)}_\tau \mathrel{+}= g^{\text{head}}_{1,\tau} + g^{\text{head}}_{14,\tau}$; $g^{(2)}_\tau \mathrel{+}= g^{(2),C}_\tau + g^{\text{head}}_{2,\tau} + g^{\text{head}}_{24,\tau}$.
+2. **Layer-2 cell backward at $\tau$:** apply (C.2)–(C.9) with $g_\tau = g^{(2)}_\tau$, $a_\tau = h^{(1)}_\tau$; this produces the layer-2 parameter gradients, the carried adjoint increment into $g^{(2)}_{\tau-1}$, and the input adjoint $\partial L / \partial a^{(2)}_\tau$ from (C.6). Cross-layer propagation is: $g^{(1)}_\tau \mathrel{+}= \partial L / \partial a^{(2)}_\tau$.
+3. **Layer-1 cell backward at $\tau$:** apply (C.2)–(C.9) with $g_\tau = g^{(1)}_\tau$, $a_\tau = x_\tau$; this produces layer-1 parameter gradients and the carried adjoint increment into $g^{(1)}_{\tau-1}$. The (C.6) output for layer 1 differentiates with respect to the data $x_\tau$ and is discarded ($x$ is a leaf).
+
+At $\tau = T_{\text{start}}$, the increments into $g^{(1)}_{T_{\text{start}}-1}$ and $g^{(2)}_{T_{\text{start}}-1}$ are computed and **discarded** — they are the intentionally truncated boundary terms (§C.5). Ordering note: step 3 at position $\tau$ must run after step 2 at position $\tau$ (so that the cross-layer seed is included) and after step 3 at $\tau + 1$ (which produced part of $g^{(1)}_\tau$); the descending loop guarantees both.
+
+### §C.5 TBPTT boundary policy (D8) — declared objective and exactness scope
+
+> **Declared BPTT objective (per window $W = [s, s + T_w)$, $T_w = 256$).**
+> $L_W(\theta\,;\,c) = \sum_{t \in W} \bigl[ L_C(t) + \lambda_{\text{aux}} \sum_c L_{c}(t) \bigr]$ with
+> (i) the carry-in states $h^{(1)}_{s-1}, h^{(2)}_{s-1}$ **frozen leaf constants** — their values are the end states of the previous window's forward pass, produced under the parameters in effect during that forward (§C.5a);
+> (ii) all auxiliary targets frozen constants, including the lookahead targets provided by the window's own extension (D16);
+> (iii) inputs $x_t$ treated as data.
+> The training procedure applies **one optimizer step per window** on $\nabla_\theta L_W$ computed by §C.2–§C.4, on the exact timeline of §C.5a.
+
+Point-by-point answers to master §27:
+
+- **What is frozen at a boundary:** the carry-in states of both layers and all aux targets (including the lookahead targets crossing the right edge).
+- **Which hidden states become leaf constants:** $h^{(1)}_{s-1}$, $h^{(2)}_{s-1}$.
+- **Which activations are stored:** only the current window's own forward values (plus its 4-cell extension, transiently). There is no cross-window activation reuse. Emission-time snapshots are an EGC mechanism (§D.5–§D.6), not a BPTT mechanism, in this spec.
+- **Which target-side gradients propagate in the current window:** the full within-window graph, including the layer-2-to-layer-1 input path (C.6) — the GRU analogue of the Stage 2.5.2 "L2 target-side gradients into the current target-window activation" fix. All targets are inside the declared objective as constants.
+- **Which temporal derivatives are intentionally truncated:** exactly the increments into $g^{(1)}_{s-1}$ and $g^{(2)}_{s-1}$ (the cross-boundary carry terms) and everything upstream of them.
+- **Which snapshots are required:** none for BPTT itself.
+- **Whether Adam may update parameters between emission and target arrival:** for BPTT, Adam updates exactly once per window — after that window's backward and before the next window's forward (§C.5a); the next window uses the updated parameters with the carry recorded before the update. For EGC this question is answered in §D.9 (updates happen at application time; VP stays exact for its declared surrogate).
+- **Exactness scope:** the window gradient is **exact** for the declared window objective above. It is **not** full BPTT over the untruncated stream, and no such claim is made anywhere.
+
+**Relation to Stage 2.5.2 (O-8) — marked UNVERIFIABLE, explicitly (review correction 4).** The Stage 2.5.2 memo's declared objective included carry-gradient terms computed with emission-time snapshots (master §16 summary). The original equations and source are unavailable; the Stage 2.5.2 bundle is not in the historical archive, and recovery was abandoned by owner decision (2026-11-30, §0.4). Therefore:
+
+> **UNVERIFIABLE:** the claim that frozen-leaf TBPTT is equivalent to, or continuous with, the Stage 2.5.2 carry-correction objective **cannot be established from any available artifact**. No equivalence or continuity is claimed, implied, or assumed anywhere in this specification.
+
+Consequence and status: frozen-leaf TBPTT is adopted as a **new, explicitly declared objective**, not a continuation of the old one. Per the review (correction 4), either a GRU-specific carry-correction derivation with tests, or explicit identification of frozen-leaf as a changed objective requiring project-owner approval, must precede implementation. This revision takes the second path and records the approval requirement as §G.5 precondition 2. (The v1.0 remark that the frozen-leaf convention eliminates the old memo's sign-flip defect class is retained strictly as a property of the new objective — it is not a statement about the old objective.)
+
+Boundary alignment detail (D8): windows tile the stream at offsets that are multiples of $T_w$; a final partial window at the budget end is trained on its actual length so that exactly 120,000 tokens are streamed. No episode-aligned special casing (O-4). The exact per-window order of operations is §C.5a.
+
+### §C.5a Exact window/update timeline (D8, D16; review correction 5)
+
+For window $j$ with span $W_j = [s_j,\, s_j + T_w)$, $s_j = j\,T_w$ (the final partial window trains on its actual length), let $\theta_j$ denote the parameter vector after window $j{-}1$'s Adam step ($\theta_0$ = initialization). The six review-demanded answers are embedded in the steps and tabulated below.
+
+1. **Carry-in (frozen leaf).** $c_j = \bigl(h^{(1)}_{s_j-1}, h^{(2)}_{s_j-1}\bigr)$ = the end states of window $j{-}1$'s forward pass, produced under $\theta_{j-1}$ and **not** modified by the intervening Adam update. For $j = 0$: zero states. These are leaves of window $j$'s gradient graph; no gradient flows into them.
+2. **Forward pass (parameters $\theta_j$).** Run cells over $t \in W_j$ from $c_j$ under $\theta_j$; store per-step activations (§B.5). Head values are computed at every position; losses follow the compute-all-mask-after convention (§B.6). The window gradient is evaluated at this same parameter point $\theta_j$.
+3. **Lookahead-target extension (D16).** Continue the **layer-1-only** forward for $d_{\max} = 4$ further positions ($s_j + T_w \dots s_j + T_w + 3$) under the same $\theta_j$, from the window's end layer-1 state. These cells seed no loss; they exist solely to supply the frozen V2/V24 targets $h^{(1)}_{t+d}$ for the window's right-edge positions ($t + d \le s_j + T_w + 3$ covers every $t \in W_j$ and every $d \in \{1, 4\}$). Token targets $x_{t+1}, x_{t+4}$ are stream data and need no forward. The extension's cell applications are then **discarded**; the next window re-processes those positions under its own parameters. No loss term is dropped at any window edge.
+4. **Backward.** §C.2–§C.4 on the stored window activations, with $c_j$ and all targets (including the extension-provided ones) frozen. Output: $\nabla_\theta L_{W_j}$, exact for the declared objective of §C.5.
+5. **Adam step.** $\theta_{j+1} = \mathrm{Adam}(\theta_j, \nabla_\theta L_{W_j})$, applied after step 4 and **before** window $j{+}1$'s forward. Exactly one optimizer step per window; no other parameter changes occur.
+6. **Carry-out.** $c_{j+1} = \bigl(h^{(1)}_{s_j + T_w - 1},\, h^{(2)}_{s_j + T_w - 1}\bigr)$ — the states produced by window $j$'s forward under $\theta_j$. The Adam update does not retroactively change them. The states therefore lag the parameters by one update at each boundary; this is declared frozen-leaf streaming semantics, not an oversight.
+
+| Review question | Answer |
+|---|---|
+| Carry-in source | Previous window's forward end-states under that window's parameters; zeros at stream start (step 1). |
+| Parameter version used for forward and gradient | $\theta_j$, i.e., the post-previous-update parameters; forward and backward are evaluated at the same point (steps 2 and 4). |
+| Lookahead targets crossing window boundaries | Supplied by the 4-cell layer-1-only extension under $\theta_j$; extension applications discarded and re-processed by the next window (step 3, D16). |
+| When targets are computed relative to Adam | All of window $j$'s targets are computed during steps 2–3, **before** window $j$'s Adam step (step 5); they are frozen thereafter and never recomputed for window $j$'s gradient. |
+| State carried into the next window after the update | Window $j$'s own forward end-states, produced under $\theta_j$ before the update; not recomputed after it (step 6). |
+| Values frozen for the window gradient | Carry-in $c_j$; all targets (including lookahead); stream tokens. Everything else is differentiated. |
+
+Stream accounting: the training stream materializes budget + 4 = **120,004** tokens; exactly **120,000** are trained (the final window's extension consumes the last 4 tokens as target-only tokens; no trained cell application uses them). The extension adds $4 \times 469 = 1{,}876$ layer-1-only forward cells per 120k run — 0.16% of the run's MAC-equivalents (§E.3) — and is declared, counted overhead (run JSON).
+
+### §C.6 Two-window finite-difference validation protocol
+
+Purpose: validate the implementation's window gradients against the **declared** objective, and quantify (not hide) the truncated cross-boundary term.
+
+Setup: fixed short test stream; windows $A = [0, T_w)$, $B = [T_w, 2T_w)$; $T_w$ small (e.g., 8) for FD precision.
+
+1. Run window $A$'s forward at current $\theta$ **including its 4-cell extension** (§C.5a); record the boundary carry $c^\ast = (h^{(1)}_{T_w - 1}, h^{(2)}_{T_w - 1})$ and **all** aux targets, including the extension-provided lookahead targets.
+2. Define $F(\theta') = L_A(\theta'\,;\,0) + L_B(\theta'\,;\,c^\ast)$ — carry, extension targets, and all other targets frozen at the recorded values; activations otherwise recomputed under $\theta'$ by an **independently written forward** (not the implementation's backward code path).
+3. Check: $\hat g_A + \hat g_B$ (implementation) vs central finite differences of $F$ — per-parameter-group, sampled entries (§F.2 for sampling and tolerances).
+4. Truncation diagnostic (reported, not pass/fail): FD of the *true chained* objective $L_A(\theta'; 0) + L_B(\theta'; c(\theta'))$ where the carry **and the lookahead targets** are recomputed under each perturbed $\theta'$; the difference from step 3 quantifies exactly the omitted cross-boundary sensitivity.
+
+The old Stage 2.5.2 memo's two-window test (48 checks, worst rel. err. $1.09 \times 10^{-7}$) validated its own declared objective; the GRU stage must re-derive and re-run its own version above — it is not inherited evidence.
+
+---
+
+## §D EGC derivation for the GRU
+
+### §D.1 Channels and delayed errors
+
+The five readouts map to three queues exactly as in Stage 2.5.2: {V1, V14} → L1, {V2, V24} → L2, {C} → CE.
+
+**Delayed error definition.** A prediction made at position $t$ with horizon $d \in \{1, 4\}$ can only be scored at $t + d$ (CE: $d = 1$; V1/V2: $d = 1$; V14/V24: $d = 4$). The **error becomes available** at $t_{\text{err}} = t + d$:
+
+$$
+e_{V1}(t) = m_t \cdot \tfrac12 \bigl\lVert \mathrm{onehot}_{65}(x_{t+1}) - p_{1,t} \bigr\rVert^2, \qquad
+e_{V14}(t) = m_t \cdot \tfrac12 \bigl\lVert \mathrm{onehot}_{65}(x_{t+4}) - p_{14,t} \bigr\rVert^2
+$$
+
+$$
+e_{V2}(t) = m_t \cdot \tfrac12 \bigl\lVert \mathrm{sg}\bigl[h^{(1)}_{t+1}\bigr] - p_{2,t} \bigr\rVert^2, \qquad
+e_{V24}(t) = m_t \cdot \tfrac12 \bigl\lVert \mathrm{sg}\bigl[h^{(1)}_{t+4}\bigr] - p_{24,t} \bigr\rVert^2
+$$
+
+$$
+e_C(t) = m_t \cdot \bigl( -\log q_t[x_{t+1}] \bigr)
+$$
+
+Because $m_t = 0$ outside the answer block (D7), masked positions produce $e = 0$ and can never exceed any threshold: **events exist only at the 64 answer positions per episode**. The event record is created at $t_{\text{err}}$, when the error value is known; the emission-time state to be differentiated is the **prediction position** $t$'s local graph. Of the 64 scored positions, the offset-128 position has a cross-episode target (§B.4.3, §D.7): its event is mechanically valid — the error is computable — and its chain trains generic state maintenance and the readout, but **no same-episode write exists for its target**, so no chain length can attribute it to a storage write.
+
+**Emission rule (declared defaults; old machinery UNVERIFIABLE, O-1).** Per channel $c$, maintain a fixed-size error histogram and an adaptive threshold $\tau_c$ (§D.8). When $e_c(t) > \tau_c$ and the queue is below its pending cap, an event is emitted with deadline delay $\Delta \sim \text{Uniform}\{1,\dots,16\}$; application is due at $t_{\text{app}} = t_{\text{err}} + \Delta$ (D10, O-1). Events whose chain span would predate the stream start are still emitted; their chain floor is clamped at position 0 with $h_{-1} = 0$ as a frozen leaf.
+
+### §D.2 Declared EGC local objective (v1.1 — review correction 3)
+
+**Data classes.** For an event with prediction position $t$, channel $c$, and chain length $K$, three classes of quantities are distinguished. This resolves the v1.0 contradiction between "every activation is frozen" and differentiating through the chain.
+
+1. **Frozen record $\mathcal{A}^\ast$ — constants of the objective:** the span token IDs $x_{t-K+1..t}$; the chain-floor states $h^{(1)}_{t-K}$ (and $h^{(2)}_{t-K}$ for L2/CE events), recorded frozen leaves; the channel target $y_c$ (token IDs for V1/V14/C; the recorded detached 128-vectors for V2/V24); the mask value $m_t$.
+2. **Differentiated variables:** all 28 parameter tensors, evaluated at the variant's **evaluation point** (below).
+3. **Recorded cache values — emission-time forward activations:** the per-step ring's $r, z, n, h_{\tau-1}$ and head values at emission. They are (i) the trigger evidence (the emission-time error that fired the event), (ii) the coefficient source of EGC-VP's fast path (§D.3, §D.6), and (iii) verification references. They are **not** constants of the objective and **not** differentiated; nothing is differentiated *through* them as if they were functions of $\theta$.
+
+**Scalar surrogate — one function, two evaluation points.**
+
+$$
+e^{\text{surr}}_c(\theta\,;\,\mathcal{A}^\ast) \;=\; \text{the channel-}c\text{ loss obtained by running the declared cell equations (A.1)–(A.4) and the channel head from the frozen floor over the frozen span under } \theta .
+$$
+
+- **EGC-VP** applies $G = \nabla_\theta e^{\text{surr}}_c$ evaluated at the **emission-time parameter vector** $\theta_{\text{emission}}$ (all 28 tensors at their emission values). It is implemented by the recorded-activation fast path with the 14 chain-read stores pinned (§D.3, §D.6): at $\theta = \theta_{\text{emission}}$ the recomputed activations coincide with the recorded cache **bit-identically** (tested, §F.3), so the fast path computes the exact gradient at that point.
+- **EGC-A** applies $G = \nabla_\theta e^{\text{surr}}_c$ evaluated at the **application-time parameter vector** $\theta_{\text{app}}$, computing the chain on a **full recompute of the span under current weights** from the frozen floor (§D.3, §D.6). This is the review-sanctioned "current-weight scalar objective" option. The v1.0 hybrid — recorded activations combined with current matrices — is **retracted and prohibited**: it is not the gradient of any declared scalar (negative control, §F.3).
+- At the VP evaluation point the surrogate value equals the recorded emission-time error (bit-identity test). At the A evaluation point the surrogate value generally differs from the recorded error (weight drift); the recorded error remains only the trigger evidence.
+- **Exactness scope:** each variant is the exact gradient of the *same declared scalar* at its own evaluation point. **Neither is the gradient of the global training objective, and neither is presented as full BPTT.** The difference between the two applied gradients is exactly the weight drift between emission and application.
+
+### §D.3 $K$-step chain backward for the GRU (v1.1)
+
+The chain backward is truncated BPTT of depth $K$ applied to the single channel error term. **Canonical form (defines the objective):** recompute the span from the frozen floor under the evaluation-point parameters (VP: emission values; A: current values), then apply (C.2)–(C.9) over the recomputed span. **VP fast path (exact at the emission point):** apply (C.2)–(C.9) directly on the recorded cache values with the 14 pinned stores (§D.6) — identical to the canonical form at $\theta_{\text{emission}}$ because the recomputation reproduces the recorded activations bit-identically there (§F.3). **EGC-A has no fast path:** the recorded activations are stale under current weights, so A must recompute; using recorded activations with current matrices is the prohibited pseudo-gradient (§F.3 negative control).
+
+For an L2 or CE event (source state $h^{(2)}_t$):
+
+$$
+g^{(2)}_t = V_c^T \rho_{c,t} \quad (\text{L2}) \qquad \text{or} \qquad g^{(2)}_t = C^T \delta^C_t \quad (\text{CE}) \tag{D.1}
+$$
+
+with $\rho$, $\delta$ computed from the record under the evaluation-point head matrix (fast path: recorded source state; canonical/A: recomputed source state). Then, for $\tau = t, t-1, \dots, t-K+1$:
+
+1. **Layer-2 step at $\tau$:** apply (C.2)–(C.4) with $g_\tau = g^{(2)}_\tau$ and the span activations $r^{(2)}_\tau, z^{(2)}_\tau, n^{(2)}_\tau, h^{(2)}_{\tau-1}$ (fast path: recorded cache values; canonical/A: recomputed); accumulate layer-2 parameter gradients via (C.7)–(C.9) with $a_\tau = h^{(1)}_\tau$ (fast path: recorded; canonical/A: recomputed layer-1 state); compute the input adjoint (C.6) and seed $g^{(1)}_\tau \mathrel{+}= \partial L / \partial a^{(2)}_\tau$ — the **layer-2-to-layer-1 cross-layer path**; propagate $g^{(2)}_{\tau-1}$ via (C.5).
+2. **Layer-1 step at $\tau$:** apply (C.2)–(C.4) with $g_\tau = g^{(1)}_\tau$ and the span activations of layer 1; accumulate layer-1 parameter gradients via (C.7)–(C.9) with $a_\tau = x_\tau$ (recorded token ID); propagate $g^{(1)}_{\tau-1}$ via (C.5).
+
+For an **L1 event**, step 1 does not exist (the L1 error does not depend on any layer-2 state, so no gradient can flow into layer 2 within the declared objective — stated explicitly because it is a common point of confusion); only step 2 runs, seeded by $g^{(1)}_t = V_c^T \rho_{c,t}$.
+
+At $\tau = t - K + 1$ the propagated adjoints into $g^{(1)}_{t-K}$, $g^{(2)}_{t-K}$ are discarded (frozen floor). All parameter gradients accumulated over the span constitute $G$. Transposed matrix uses in the loop: $U^{(1)T}_r, U^{(1)T}_z, U^{(1)T}_n$ (every step), and for L2/CE additionally $U^{(2)T}_r, U^{(2)T}_z, U^{(2)T}_n, W^{(2)T}_r, W^{(2)T}_z, W^{(2)T}_n$ plus the head $V_c^T$ / $C^T$ — this list is exactly what determines the VP pinning set (§D.6).
+
+**$K = 1$ closed forms (corrected — review correction 1).** With $g = \partial e / \partial h_t$ and the candidate adjoint $\bar g^{n} = (1 - z) \odot (1 - n_t^2) \odot g$ from (C.2), define the reset-gate adjoint
+
+$$
+u_r \;:=\; r_t \odot (1 - r_t) \odot h_{t-1} \odot \bigl( U_n^T \bar g^{n} \bigr) \;=\; \bar g^{r}_t \quad \text{(identical to (C.4) at } \tau = t\text{)} .
+$$
+
+The corrected $K = 1$ reset-gate parameter gradients are then
+
+$$
+\nabla_{b_r} = u_r, \qquad \nabla_{W_r} = u_r\, a_t^T, \qquad \nabla_{U_r} = u_r\, h_{t-1}^T .
+$$
+
+The $n$-gate and $z$-gate $K{=}1$ forms of v1.0 are correct and retained (with $\bar g^{n}_i = (1 - z_i)(1 - n_{t,i}^2)\, g_i$ and $\bar g^{z}_i = (h_{t-1,i} - n_{t,i})\, z_i (1 - z_i)\, g_i$):
+
+$$
+\nabla_{b_n} = (1 - z)(1 - n_t^2) \odot g, \qquad
+\nabla_{W_n[i,j]} \text{ contribution } = \bar g^{n}_i\, a_{t,j}, \qquad
+\nabla_{U_n[i,j]} \text{ contribution } = \bar g^{n}_i\, r_{t,j} h_{t-1,j},
+$$
+
+$$
+\nabla_{b_z} = (h_{t-1} - n_t) \odot z_t (1 - z_t) \odot g, \qquad
+\nabla_{W_z[i,j]} \text{ contribution } = \bar g^{z}_i\, a_{t,j}, \qquad
+\nabla_{U_z[i,j]} \text{ contribution } = \bar g^{z}_i\, h_{t-1,j}.
+$$
+
+**Defect note (what v1.0 got wrong).** v1.0 wrote the reset-gate forms with diagonal-only factors $U_n[i,i]$, e.g. $\partial h_{t,i}/\partial b_{r,i} = (1-z_i)(1-n_i^2)\,U_n[i,i]\,h_{t-1,i}\,r_i(1-r_i)$. That expression is the *scalar partial* $\partial h_{t,i}/\partial b_{r,i}$ — correct as such — but it is **not** the gradient contribution. Perturbing $b_{r,i}$ changes $r_i$, which enters the candidate preactivation of **every** unit $k$ through row $k$ of the dense $U_n$ ($s^n_k = \cdots + \sum_j U_n[k,j]\, r_j h_{t-1,j}$), so those units' adjoints $\bar g^{n}_k$ contribute cross-terms. The gradient requires the full column contraction $(U_n^T \bar g^{n})_i = \sum_k U_n[k,i]\, \bar g^{n}_k$; the diagonal-only form drops $\sum_{k \ne i} U_n[k,i]\, \bar g^{n}_k\, h_{t-1,i}\, r_i (1 - r_i)$. The $n$- and $z$-gate forms have no such cross-terms ($n_i$ and $z_i$ affect only $h_{t,i}$ within the step), which is why only the reset-gate trio was defective. For $K > 1$ the recursion (C.2)–(C.9) is used; the corrected $K{=}1$ forms are its $\tau = t$ special case and are validated against it in §F.3. Tests that **fail** on the diagonal-only form are mandatory (§F.3).
+
+### §D.4 Update routing and sign convention
+
+| Event class | Emitting channel | Head parameters updated | Layer-2 backbone updated | Layer-1 backbone updated |
+|---|---|---|---|---|
+| L1 | V1 or V14 | that head matrix + bias only | **no** (no path in the declared objective) | yes (K-chain) |
+| L2 | V2 or V24 | that head matrix + bias only | yes (K-chain) | yes (cross-layer K-chain) |
+| CE | C | $C$, $b_C$ | yes (K-chain) | yes (cross-layer K-chain) |
+
+No event class updates any non-emitting head (their errors do not appear in the declared objective), and no event class updates biases or matrices that do not lie on its gradient path. Under D17 this table is literal: the Adam step of an event includes exactly the parameters this table marks "updated".
+
+**Sign convention (explicit).** Every applied update is a descent step on the declared local objective:
+
+$$
+\theta \leftarrow \theta - \eta \, G \qquad \text{(per-parameter, via the shared optimizer, §D.9)}
+$$
+
+Worked examples of the sign: for a V2 event, $V_2 \leftarrow V_2 - \eta\, \rho_{2,t} (h^{(2)}_t)^T$ with $\rho_{2,t} = p_{2,t} - y_{2,t}$ — a positive residual (over-prediction) decreases the weights that amplified the source state. For a CE event, $\delta^C_t = q_t - \mathrm{onehot}(x_{t+1})$; probability mass is moved toward the true token. For backbone gates, (C.2)–(C.4) inherit the sign of the upstream adjoint; a chain update moves gate parameters in the direction that would have reduced the emission-time error, under the declared surrogate of §D.2.
+
+### §D.5 Saved emission records
+
+Per-step record (immutable, written once by the forward pass, shared between BPTT and EGC; see the ring below):
+
+| Field | Size (f64) | Used by |
+|---|---:|---|
+| L1: $r^{(1)}_\tau, z^{(1)}_\tau, n^{(1)}_\tau, h^{(1)}_{\tau-1}$ | 4 × 128 | all chains (VP fast path coefficients; verification references) |
+| L1: token ID $x_\tau$ | 2 B (int) | L1 chains (expands to one-hot for (C.7)) |
+| L2: $r^{(2)}_\tau, z^{(2)}_\tau, n^{(2)}_\tau, h^{(2)}_{\tau-1}, h^{(1)}_\tau$ | 5 × 128 | L2/CE chains (VP fast path coefficients; verification references) |
+
+Per-event record (unique to the event):
+
+| Field | Notes |
+|---|---|
+| `event_id`, queue (L1/L2/CE), channel | identity; ledger keys |
+| $t_{\text{pred}}$, $t_{\text{err}} = t_{\text{pred}} + d$, $\Delta$, $t_{\text{app}}$ | timing; deadline enforcement |
+| error value $e_c$ (emission-time); mask value | trigger evidence |
+| target payload | token IDs (V1/V14/C) or detached 128-vectors (V2/V24) — frozen record data (§D.2) |
+| source state(s) | $h^{(1)}_{t_{\text{pred}}}$ (L1) or $h^{(2)}_{t_{\text{pred}}}$ (L2/CE) — VP fast path and verification; A recomputes the source from the span |
+| chain span reference | $[t_{\text{pred}} - K + 1,\, t_{\text{pred}}]$ into the per-step ring (L1-only ring for L1 events) |
+| generation handle (VP only) | the pinned 14-store matrix generation (§D.6) |
+| status | pending / applied / discarded\_{deadline, cap, norm, nonfinite, evicted} |
+
+**Step-record ring.** Preallocated immutable array of $D = K + d_{\max} + \Delta_{\max} + 8$ slots ($d_{\max} = 4$, $\Delta_{\max} = 16$ → $D = 124$ at $K = 96$; 60 at $K = 32$). Each slot is refcounted by pending events. On wraparound, a referenced slot is copied into the owning record (copy-on-evict, counted `discarded_evicted` never occurs silently — eviction copies are counted separately). With the default timing, an event's span cannot be evicted before application (application occurs at most $t_{\text{pred}} + 20$; eviction of the span floor occurs at $t_{\text{pred}} - K + 1 + D \ge t_{\text{pred}} + 24$), so copies are expected to be zero; the bound is still implemented and counted. Under the v1.1 objective (§D.2) the chains read from the ring only the floor states, the token IDs, and — for the VP fast path — the recorded activations; the stored activations double as verification references (recompute-at-emission bit-identity, §F.3).
+
+### §D.6 EGC-VP versioning policy vs EGC-A (v1.1)
+
+**Which stores must be versioned (14), and why.** A store must be pinned iff the chain computation **reads its value**: the transposed adjoint matvecs (C.4)–(C.6), the carry update (C.5), and the head deltas (D.1). Under the emission point these values would otherwise have drifted; the pinned generations keep the VP fast path exact (§D.2):
+
+| Store | Shape | Bytes (f64) | Required by | Transposed use |
+|---|---|---:|---|---|
+| $V_1$ | (65,128) | 66,560 | L1 events | $g^{(1)} = V_1^T \rho$ |
+| $V_{14}$ | (65,128) | 66,560 | L1 events | $V_{14}^T \rho$ |
+| $V_2$ | (128,128) | 131,072 | L2 events | $V_2^T \rho$ |
+| $V_{24}$ | (128,128) | 131,072 | L2 events | $V_{24}^T \rho$ |
+| $C$ | (65,128) | 66,560 | CE events | $C^T \delta^C$ |
+| $U^{(1)}_r, U^{(1)}_z, U^{(1)}_n$ | 3 × (128,128) | 393,216 | L1, L2, CE | recurrent adjoints in every layer-1 chain step (C.5), and $U^{(1)T}_n$ inside (C.4) |
+| $U^{(2)}_r, U^{(2)}_z, U^{(2)}_n$ | 3 × (128,128) | 393,216 | L2, CE | layer-2 chain adjoints |
+| $W^{(2)}_r, W^{(2)}_z, W^{(2)}_n$ | 3 × (128,128) | 393,216 | L2, CE | cross-layer input path (C.6) |
+| **Total** | **14 stores** | **1,641,472 B = 1.565 MiB per generation** | | |
+
+**Stores that are deliberately NOT versioned:** all biases $b^{(\cdot)}_{\cdot}$ and all layer-1 input matrices $W^{(1)}_{\cdot}$. Rationale (v1.1, sharpened): the chain **never reads their values**. $W^{(1)T}$ would be needed only to differentiate with respect to the data $x_\tau$, which is discarded; biases never appear in any matvec. Under the v1.1 recomputed-objective definition (§D.2) these tensors do lie on the differentiated path — the recomputed forward depends on them — but their gradients at the evaluation point are carried entirely by the adjoints: $\nabla_{b} = \sum_\tau \bar g^{(\cdot)}_\tau$ and $\nabla_{W^{(1)}} = \sum_\tau \bar g^{(\cdot)}_\tau x_\tau^T$ are exact at $\theta_{\text{emission}}$ (VP) or $\theta_{\text{app}}$ (A) without the chain ever reading those tensors' values. Only stores whose **values drift and are read** require pinning. This is the master §29 question ("do not assume only the readout matrices need pinning") answered constructively: **nine GRU matrices beyond the five readouts require historical versions** — the three layer-1 recurrent matrices, the three layer-2 recurrent matrices, and the three layer-2 input matrices. The exactness of the non-pinned gradients is validated by FD around the evaluation point, perturbing all 28 tensors (§F.3).
+
+Pin lifetime: from record creation ($t_{\text{err}}$) until the chain is computed at application; releases are transactional (§F.5, repairing the master §19 defects: validate → mutate refcount → free storage → mark handle → count, with invalid/duplicate attempts counted separately). Copy-on-write: any update to a pinned store while pins are outstanding creates a new generation; outstanding references keep the emission generation alive.
+
+**EGC-A (D11, O-9).** EGC-A pins nothing. Its chain is the **canonical recompute form**: the span is recomputed from the frozen floor under the current parameters, and (C.2)–(C.9) run on the recomputed activations with current matrices everywhere. It is the exact gradient of the §D.2 surrogate at $\theta_{\text{app}}$ — the review-sanctioned current-weight scalar objective. It is **not** the v1.0 hybrid (recorded activations with current matrices), which is not the gradient of any declared scalar and is prohibited (§F.3 negative control). The two variants are mathematically distinct in every matrix read and in their evaluation points; no code path may make them silently coincide (a runtime assertion compares their update directions on a test event and must show a nonzero difference; §F.3). What the *old* Stage 2.5.2 EGC-A computed remains UNVERIFIABLE (O-9, §0.4); the new definition is a declared choice, not a continuity claim.
+
+### §D.7 Credit-span analysis (v1.1 — corrected indexing; review correction 2)
+
+**Two distinct distances on Copy-64.**
+
+1. **Benchmark copy distance (65).** The content symbol applied at episode offset $k \in [0, 63]$ reappears as the answer token at offset $65 + k$. This is the task's namesake dependency.
+2. **Scored-target credit distance (64).** A scored prediction at episode offset $o \in [65, 128]$ (mask (B.5)) has target $x_{t+1}$ — the token at episode offset $o + 1$. For $o \in [65, 127]$ that target is the answer token at offset $o + 1 \in [66, 128]$, which repeats the content symbol **written** at episode offset $(o+1) - 65 = o - 64 \in [1, 63]$. The gradient of the loss at $t$ must therefore reach the cell application at $t - 64$ — the application that ingested that content symbol: temporal distance **64**.
+
+**Chain-span requirement.** The chain span $[t - K + 1,\ t]$ must contain the write application at $t - 64$:
+
+$$
+t - K + 1 \;\le\; t - 64 \quad\Longleftrightarrow\quad K \;\ge\; 65 .
+$$
+
+The inclusive chain covering the write and the prediction is 65 cells: **$K_{\min} = 65$**. (v1.0's $K_{\min} = 66$ was off by one: it anchored the write at $t - 65$, using the benchmark copy distance and ignoring the $+1$ target shift of (B.6)–(B.8). The benchmark and mask are unchanged.)
+
+**Position-by-position indexing (exhaustive over the 64 scored offsets; script-verified, Appendix B):**
+
+| Episode offset $o$ | Target of the loss at $o$ | Matching write in the same episode | Credit distance |
+|---|---|---|---|
+| $65 \dots 127$ (63 offsets) | answer token at $o+1$, repeating content $o - 64$ | cell application at $o - 64 \in [1, 63]$ | 64 |
+| $128$ (1 offset) | next episode's first content token (§B.4.3) | **none** — cross-episode | — |
+
+Two consequences visible in the table: (i) content symbol 0 is never a scored target within its own episode — the position that would target it (offset 64) is the masked delimiter; (ii) the offset-128 position is a mechanically valid event (its error is computable) whose chain trains generic state maintenance and the readout, but no chain length can attribute it to a storage write.
+
+**Per-channel spans.**
+
+- CE and V1 ($d = 1$, token targets): distance 64 → $K \ge 65$.
+- V14 ($d = 4$): target $x_{t+4}$ is the answer token at $o + 4$, repeating content at $o - 61$ → distance 61 → $K \ge 62$; valid only for $o \le 124$; for $o \in \{125, \dots, 128\}$ the target is cross-episode (4 positions per episode).
+- V2/V24: targets are frozen recorded layer-1 states (D6); no separate write-position arithmetic applies to them; the binding requirement is set by the token channels.
+- The **shared** chain length must serve the worst channel: $K_{\min} = 65$.
+
+**Consequences for the two candidate $K$ values (O-11).**
+
+- With the inherited-style $K = 32$: $32 < 65$ — **no event chain can reach any write cell.** EGC could then only train the read-out mechanism, the heads, and generic state maintenance — never the storage writes. This is a structural prediction, consistent with the old tanh EGC's near-chance Copy-64 results, and it should be treated as a testable hypothesis rather than silently accepted.
+- With the recommended $K = 96$: every event chain spans the full write→target dependency with margin $96 - 65 = 31$ steps (cross-layer hops add no extra temporal depth because layer 2 consumes $h^{(1)}_\tau$ at the same $\tau$).
+- **Cost of length:** chain norms multiply one-step Jacobians; the old diagnostic measured V24 chain norms up to $5.54 \times 10^{38}$ at $K = 32$-class mechanics (master §21). At $K = 96$, norm explosion is expected to be at least as severe; the only in-spec mitigation is D14 (discard and count). This is flagged as uncertain area §0.3.1.
+
+Recommendation: primary comparison at $K = 96$; the $K = 32$ variant retained as a documented diagnostic if the reviewer prefers inherited comparability (O-11) — with the explicit structural caveat above. Either choice must be recorded in the run configuration before any comparison run.
+
+### §D.8 Thresholds, histograms, stability statistics (structures locked, formulas deferred)
+
+Per channel (5 channels): error histogram (64 fixed bins, log-scale, range $[10^{-8}, 10^{8}]$), adaptive threshold $\tau_c$, and stability statistics as **fixed arrays of shape (channels × age-bands × 2)** (sum/count pairs), never per-observation allocations — this directly repairs the master §18 stability-accounting defect that fabricated linear memory growth. Exact update formulas for $\tau_c$ and the age bands are an implementation-stage item to be **declared anew** at implementation (the old formulas are UNVERIFIABLE, O-6); the memory-relevant shapes are locked now so §E numbers hold.
+
+### §D.9 Optimizer semantics for delayed updates (D12, D17; O-2 UNRESOLVED)
+
+All three systems share one optimizer configuration (Adam, lr $10^{-3}$). BPTT applies one Adam step per window on the window gradient (timeline §C.5a). EGC systems apply Adam steps at **application time**, using the delayed chain gradient $G$ as the gradient sample for that step, with **sparse-step semantics (D17)**: the step includes exactly the parameters on the event's gradient path (§D.4) — an L1 event steps layer-1 backbone plus the emitting head (82,881 elements), an L2 event both layers plus the emitting head (189,696), a CE event both layers plus $C, b_C$ (181,569); all other parameters, and their Adam moments, are untouched by that step (no momentum decay on non-path parameters). This makes §D.4's "no event class updates non-path parameters" literal under Adam. Declared consequences, stated so they cannot be mistaken for exactness claims:
+
+- Adam moments at application time do not reflect emission-time gradient statistics; this is part of the declared EGC semantics.
+- EGC update count is mechanism-native (one per applied event) and will differ from BPTT's (one per window); the comparison holds the token budget, data, initialization, and optimizer constant and reports both update counts (master §39, §40).
+- Parameters may change freely between emission and application. EGC-VP stays exact for its surrogate at the emission point because its chain reads the pinned emission versions of the 14 chain-read stores and the recorded activations coincide with the recomputed span at that point (§D.2, §D.6); EGC-A's surrogate is defined at application-time weights and is evaluated by full recompute.
+- Fallback if the reviewer prefers maximum simplicity: plain SGD with fixed $\eta$ for **all three** systems (identical across systems, trivially documented). This decision does not change any derivation above, only the applied update rule.
+
+### §D.10 Event lifecycle invariants (declared now, tested in §F.5)
+
+- Every emitted event is counted exactly once in the ledger and ends in exactly one terminal state: $\text{fired} = \text{applied} + \text{discarded} + \text{pending}$ must hold after every processed token.
+- Deadlines: an event is applied at the first processing step $\ge t_{\text{app}}$; if its queue discipline or the cap forces earlier resolution it is discarded with an explicit reason code. No silent drops.
+- Application order: pending events are processed in ascending $t_{\text{app}}$; sequential application (each update sees the previous updates' parameter state; VP pins were fixed at emission and are unaffected).
+- Non-finite or over-norm chain gradients (D14): discard with reason code `discarded_nonfinite` / `discarded_norm`; the ledger records the norm value. Hiding either class is prohibited (master §40).
+
+---
+## §E Parameter and memory analysis
+
+All numbers in this section are produced by `scripts/verify_stage26_counts.py` (Appendix B). Estimates are labeled ESTIMATE; nothing here is a measurement.
+
+### §E.1 Parameter count and bytes (float64)
+
+| Quantity | Value |
+|---|---:|
+| Parameters (28 tensors) | 231,363 |
+| Parameter bytes | 1,850,904 B = 1.7652 MiB |
+| Adam moments $m, v$ | 3,701,808 B = 3.5303 MiB |
+| Transient gradient buffer | 1.7652 MiB |
+
+### §E.2 Activation and runtime memory
+
+| Structure | Size | Notes |
+|---|---:|---|
+| BPTT per-step activation cache | 14,874 B/step | cell records 9,218 B (L1: $r,z,n,h_{t-1}$ + token ID; L2: $r,z,n,h_{t-1},h^{(1)}_t$) + head cache 3,608 B + V2/V24 detached targets 2,048 B |
+| BPTT window $T_w = 256$ | ≈ 3.63 MiB | freed after the window update |
+| Lookahead extension (D16) | transient, 4 layer-1-only cells per window | freed after the window's backward |
+| EGC step ring, $K = 96$ | $D = 124$ slots ≈ 1.090 MiB | $D = K + 4 + 16 + 8$ |
+| EGC step ring, $K = 32$ | $D = 60$ slots ≈ 0.527 MiB | |
+| Per-event unique record | ≤ ≈ 4.1 KB | 2 source states + 2 targets + IDs/handles |
+| VP version generation (14 stores) | 1.565 MiB | shared; copied only on COW |
+| VP live-version bound (32 pending) | 51.7 MiB analytic worst case | expected far lower; **measured live-version bytes are reported at every checkpoint** |
+| Thresholds/histograms/stability | fixed arrays, < 10 KB | §D.8 shapes |
+
+Total resident ESTIMATE: Python + NumPy runtime (~80–150 MB) + model/optimizer (~5.3 MiB) + the structures above (worst case < 60 MiB) — comfortably below the 4 GB laptop constraint **by estimate**. Master §2.10 applies: this is not a laptop test, and none may be claimed until the target-hardware run happens.
+
+### §E.3 Operation taxonomy and canonical counts (v1.1 — complete accounting; review correction 7)
+
+Categories (repairing master §17): `mm_mac` (dense matrix–vector MACs only), `rank1_mul` (outer products), `rank1_add` (rank-1 accumulation into gradient buffers), `vec_dot` (explicit dot products), `vec_reduce` (reductions: sums, maxima, argmaxes), `ew_mul`, `ew_add` (includes subtraction), `div`, `nonlinear` (exp/tanh/log/sqrt element applications), `control` (comparisons, indexing, masking decisions, one-hot construction; excluded from arithmetic totals), plus an estimated memory-traffic figure. **No mixed "arithmetic FLOPs" scalar is reported without its category breakdown.** Dense matrix MACs and vector operations are reported separately throughout.
+
+**Counting conventions (declared; v1.0's elementwise tables were internally inconsistent with v1.0's own canonical rules and are corrected here — see the change log):**
+
+- **OC-1.** A dense matvec is `mm_mac` with 1 MAC per matrix element; it produces a fresh output vector; vector sums are counted separately.
+- **OC-2.** Preactivation $s = (W a + U h) + b$: 2 `ew_add` per element (pairwise sum of three vectors).
+- **OC-3.** $\sigma(x) = 1/(1 + e^{-x})$: 1 `ew_mul` (negate) + 1 `nonlinear` (exp) + 1 `ew_add` (+1) + 1 `div`. $\tanh$: 1 `nonlinear`. All other elementwise ops are counted as they appear.
+- **OC-4.** Backward reads the forward cache; quantities not cached ($(1-z)$, $r \odot h_{t-1}$, residuals) are recomputed and their ops counted.
+- **OC-5.** Every gradient accumulation $A \mathrel{+}= B$: rank-1-shaped → `rank1_add`, 1 per element; vector-shaped (bias accumulations included) → `ew_add`, 1 per element.
+- **OC-6.** Pairwise sums of $k$ vectors: $k - 1$ `ew_add` per element.
+- **OC-7.** Losses, compute-all-mask-after (§B.6). Softmax (C head, every position): 1 `vec_reduce` (max) + 65 `ew_add` (subtract max) + 65 `nonlinear` (exp) + 1 `vec_reduce` (sum) + 65 `div`. CE loss per position: 1 `nonlinear` (log of the target component) + 1 `ew_mul` (negate) + 1 `ew_mul` (mask). Regression loss per head: residual (dim `ew_add`) + squares (dim `ew_mul`) + 1 `vec_reduce` (sum) + 1 `ew_mul` (×½) + 1 `ew_mul` (mask).
+- **OC-8.** Adam per applied step, per parameter element: $m$-update (2 `ew_mul` + 1 `ew_add`), $v$-update (2 `ew_mul` + 1 `ew_add`), $\sqrt{\cdot}$ (1 `nonlinear`), $+\varepsilon$ (1 `ew_add`), divide (1 `div`), $\times\eta$ (1 `ew_mul`), subtract (1 `ew_add`) → **5 `ew_mul` + 3 `ew_add` + 1 `div` + 1 `nonlinear`** per element; scalar bias corrections are `control`.
+- **OC-9.** Gradient-norm reporting per window, per tensor: numel `ew_mul` (squares) + 1 `vec_reduce` (sum) + 1 `nonlinear` (sqrt).
+- **OC-10.** `control` excluded from arithmetic totals.
+- **OC-11.** `vec_dot`: zero occurrences in the steady-state training loop and EGC chains; used only in validation/test diagnostics and reported there.
+
+Per GRU layer per step, forward ($H = 128$; $I = 65$ layer 1, $128$ layer 2):
+
+| Category | Layer 1 ($I{=}65$) | Layer 2 ($I{=}128$) | Rule |
+|---|---:|---:|---|
+| mm_mac | 74,112 | 98,304 | $3HI + 3H^2$ |
+| ew_add | 1,280 | 1,280 | $10H$ (OC-2: $6H$; σ: $2H$; $(1-z)$: $H$; state sum: $H$) |
+| ew_mul | 640 | 640 | $5H$ (σ: $2H$; $r \odot h_{t-1}$: $H$; state update: $2H$) |
+| div | 256 | 256 | $2H$ |
+| nonlinear | 384 | 384 | $3H$ (2 exp + 1 tanh) |
+
+Per GRU layer per step, backward:
+
+| Category | Layer 1 | Layer 2 | Rule |
+|---|---:|---:|---|
+| mm_mac (adjoint matvecs) | 90,496 | 114,688 | $4H^2 + 3HI$ ($U_n^T \times 2$, $U_z^T$, $U_r^T$; $W_r^T, W_z^T, W_n^T$) |
+| rank1_mul | 74,112 | 98,304 | $3HI + 3H^2$ |
+| rank1_add | 74,112 | 98,304 | $3HI + 3H^2$ (OC-5; **absent from v1.0**) |
+| ew_mul | 1,536 | 1,536 | $12H$ ($11H$ adjoint products + $H$ recomputing $r \odot h_{t-1}$, OC-4) |
+| ew_add | 1,536 | 1,536 | $12H$ ($11H$ + $H$ recomputing $(1-z)$, OC-4; includes bias accumulations $3H$, carried-adjoint sum $3H$, input-adjoint sum $2H$) |
+
+Heads and losses, per step (all five heads at every position; losses per OC-7):
+
+| Category | Forward | Backward | Rule |
+|---|---:|---:|---|
+| mm_mac | 57,728 | 57,728 | five gemvs / five transposed adjoint matvecs |
+| rank1_mul | 0 | 57,728 | five outer products |
+| rank1_add | 0 | 57,728 | five accumulations (OC-5) |
+| ew_add | 902 | 1,670 | fwd: biases 451 + softmax subtract 65 + residuals 386; bwd: δ 65 + residual recompute 386 + bias accumulations 451 + adjoint seeds 640 + cross-layer seed 128 |
+| ew_mul | 396 | 386 | fwd: CE negate+mask 2 + squares 386 + ×½ 4 + masks 4; bwd: $m\rho$ scalings 386 |
+| div | 65 | 0 | softmax |
+| nonlinear | 66 | 0 | softmax exp 65 + CE log 1 |
+| vec_reduce | 6 | 0 | softmax max+sum 2 + loss sums 4 |
+
+**Per-token training totals (both layers + heads + losses):**
+
+| Category | Per token |
+|---|---:|
+| mm_mac | 493,056 (forward 230,144 + backward 262,912) |
+| rank1_mul | 230,144 |
+| rank1_add | 230,144 |
+| MAC-equivalents (mm_mac + rank1_mul) | **723,200** (unchanged from v1.0) |
+| ew_add | 8,204 |
+| ew_mul | 5,134 |
+| div | 577 |
+| nonlinear | 834 |
+| vec_reduce | 6 |
+| vec_dot | 0 (OC-11) |
+
+**Per 120,000-token BPTT run** (469 windows: 468 full + one partial of 192 tokens): MAC-equivalents $8.6784 \times 10^{10}$; rank1_add $2.7617 \times 10^{10}$; ew_add $9.8448 \times 10^{8}$; ew_mul $6.1608 \times 10^{8}$; div $6.9240 \times 10^{7}$; nonlinear $1.0008 \times 10^{8}$; vec_reduce $7.2 \times 10^{5}$. Optimizer (OC-8, 469 dense steps over all 231,363 elements): ew_mul $5.4255 \times 10^{8}$, ew_add $3.2553 \times 10^{8}$, div $1.0851 \times 10^{8}$, nonlinear $1.0851 \times 10^{8}$. Gradient-norm reporting (OC-9, per window, cumulated): ew_mul $1.0851 \times 10^{8}$, vec_reduce $1.0851 \times 10^{8}$, nonlinear $1.3132 \times 10^{4}$. Lookahead extension (D16): 1,876 layer-1-only forward cells = $1.3903 \times 10^{8}$ MAC-equivalents (0.160% of the run total). 8 validation passes ≈ $9.5003 \times 10^9$ MAC-equivalents (forward mm only) plus per-position softmax/loss canonical ops and one argmax `vec_reduce` per position. Wall-clock ESTIMATE at an effective $(0.5{-}3) \times 10^9$ MAC/s for small-matrix NumPy work: roughly 0.5–3 minutes of pure compute per run on a modern desktop CPU, before Python-loop overheads; the real number must be measured (§G.4 records it). The count is $\Theta(\text{tokens})$ — independent of $T_w$ — because each token belongs to exactly one window.
+
+**EGC per-event costs** ($K = 96$; per applied event, MAC-equivalents unless stated). Per chain step, backward: layer 1 = $90{,}496 + 74{,}112 = 164{,}608$; both layers = $377{,}600$ (mm_mac + rank1_mul only; per-category chain-step detail: mm_mac 205,184, rank1_mul 172,416, rank1_add 172,416, ew_mul/ew_add 3,072 each for a both-layer step):
+
+| Component | L1 event | L2 event | CE event |
+|---|---:|---:|---:|
+| Chain backward (VP fast path; also the backward component of A) | $K \times 164{,}608 = 1.5802 \times 10^7$ | $K \times 377{,}600 = 3.6250 \times 10^7$ | same as L2 |
+| Head delta + accumulation (backward, one head) | 8,320 | 16,384 | 8,320 |
+| Span recompute (A only) | $K \times 74{,}112 = 7.1148 \times 10^6$ | $K \times 172{,}416 = 1.6552 \times 10^7$ | same as L2 |
+| Head recompute (forward, A only) | 8,320 | 16,384 | 8,320 |
+| **VP total** | $1.5811 \times 10^7$ | $3.6266 \times 10^7$ | $3.6258 \times 10^7$ |
+| **A total** | $2.2934 \times 10^7$ | $5.2834 \times 10^7$ | $5.2818 \times 10^7$ |
+
+Sparse Adam application per event (D17, OC-8 rates): L1 82,881 elements; L2 189,696; CE 181,569. Total EGC compute is (applied events) × per-event cost + per-event Adam and is reported from measured applied-event counts — no invented event rate appears here.
+
+### §E.4 Snapshot requirements (summary)
+
+- BPTT: no snapshots beyond the window activation cache and the transient D16 extension (§E.2).
+- EGC (both variants): per-step ring + per-event records (§D.5); the ring is the only shared activation store and its eviction policy is copy-on-evict with counters.
+- EGC-VP additionally: pinned matrix generations (§D.6), COW on update-under-pin, transactional release.
+
+### §E.5 Computational implications for the laptop objective
+
+At the specified scales, memory is not the binding constraint by estimate; wall-clock is dominated by Python/NumPy call overhead on small matrices rather than by arithmetic. Both claims require measurement on the target hardware before any laptop-feasibility statement (master §2.10, §40). The 4 GB laptop run is **not** part of the pilot's acceptance gates; it is a separate, later verification.
+
+---
+
+## §F Validation plan
+
+### §F.0 Test-infrastructure requirements (repairs master §16/§20 defect classes)
+
+1. **Explicit test registry.** A hardcoded registry list (id, function, group); the runner executes exactly the registry — no name-pattern discovery, so silent skips are impossible. The report must show `registered == executed == passed` and any skip must carry a registered reason and count as a failure of the report gate.
+2. **Source binding.** The test report records the SHA-256 of the module under test; the future aggregator must check the **exact** required hash (not merely nonemptiness) and validate every top-level and nested configuration field against the expected configuration, and enforce the exact expected run-set before producing comparison tables (master §20).
+3. **Independent FD reference.** Every finite-difference reference is computed by a separately written forward evaluation that shares no code with the implementation's backward path.
+4. **Sabotage sensitivity.** Each gradient test suite must include at least one deliberate sign flip / dropped term applied to a copy of the backward code, and must demonstrably **fail** on it. A test that cannot fail is not a test (master §32).
+5. **Driver integrity.** `--only` and `--phase` must count refused runs as failures; the driver compares every environment and configuration field, including vocabulary-policy fields (master §20).
+
+### §F.1 Forward correctness tests
+
+- Fixed small deterministic inputs (specified token sequences, $H = 128$ and a reduced $H = 16$ variant); several steps; hand-computable expected values.
+- Compare every implemented quantity against an independently written reference forward: $r_t$, $z_t$, $n_t$, $h_t$ for both layers, all five head outputs.
+- Orientation/convention detection: the test must fail under (a) reset-after convention, (b) transposed $U$ storage, (c) $z$ interpreted as the candidate gate — each is a mandatory negative control.
+
+### §F.2 BPTT gradient checks (central differences)
+
+- **Configurations:** reduced fast config ($H = 16$ both layers, $T_w = 16$, vocab 9) for exhaustive coverage, plus a full-size spot check ($H = 128$, $T_w = 32$, ≥ 64 sampled entries per tensor).
+- **Coverage:** all 28 parameter tensors — every $W/U/b$ of both gates and candidate, both layers, all five heads. Sampling: all entries for biases; ≥ min(16, numel) random entries (fixed seed) per matrix.
+- **Perturbation:** $\varepsilon_{ij} = 10^{-5} \max(1, |\theta_{ij}|)$, central differences on the declared window objective with the §C.6 freezing recipe (carries and targets frozen at the unperturbed values, **including the §C.5a extension-provided lookahead targets** — the FD must match the declared objective, not the true chained one).
+- **Metric and tolerances:** relative error $|\hat g - g| / \max(10^{-6}, |\hat g|, |g|)$; pass if ≤ $10^{-6}$ on ≥ 99% of checked entries and ≤ $10^{-4}$ absolute worst; any systematic failure pattern (e.g., ≈ 2.0 ratio ⇒ sign error) is a bug, not noise.
+- **Multi-window:** the §C.6 two-window protocol; additionally verify that each window's gradient is invariant to a *separate* perturbation of the other window's parameters (frozen-leaf semantics).
+- **Boundary carry test:** verify that no gradient component depends on the frozen carry (perturb the carry → gradient unchanged; the FD of the declared objective confirms).
+- **Cross-layer:** perturb layer-2 tensors and confirm nonzero, FD-matching components in layer-1 gradient accumulators, and vice versa (layer-1 parameters must influence layer-2 head losses through $a^{(2)}_t$).
+- **Update-between-windows:** apply an Adam step after window A and re-verify window B's gradient against FD at the updated parameters (the §C.5a semantics).
+
+### §F.3 EGC local-derivative checks (v1.1 — aligned with the §D.2 definitions)
+
+- **FD reference (rewritten).** An independently written span evaluation: from the frozen record $\mathcal{A}^\ast$ (floor states, token IDs, targets, mask), run the cell equations and the channel head under the perturbed parameters and return the loss value. Shares no code with the implementation's chain.
+- **VP check:** central FD of $e^{\text{surr}}_c(\theta; \mathcal{A}^\ast)$ around $\theta_{\text{emission}}$, perturbing sampled entries of **all 28 tensors** — including the 14 pinned stores (their pinned values are perturbed) and the non-pinned $W^{(1)}$/biases (whose gradients the fast path produces without reading them; the FD validates that they are exact). The implementation's fast-path $G$ must match.
+- **A check:** central FD around $\theta_{\text{app}}$, the reference recomputing the span under perturbed current weights; the implementation's recompute-chain $G$ must match.
+- **Bit-identity:** recompute the span at $\theta_{\text{emission}}$ from the record; every activation and the surrogate value must equal the recorded cache and the recorded error **bit-identically**.
+- **Diagonal-sabotage test (review correction 1):** a copy of the chain with $u_r$'s $(U_n^T \bar g^{n})$ replaced by the diagonal-only $U_n[i,i]\,\bar g^{n}_i$ form **must FAIL** the FD check whenever $U_n$ has off-diagonal mass (scenario built with dense random $U_n$); a zero-off-diagonal control ($U_n$ diagonal) must **PASS** in both forms (guards against a reversed test).
+- **Stale-record negative control:** running the A-variant chain on recorded activations (the v1.0 hybrid) **must FAIL** the FD check at $\theta_{\text{app}}$; this proves the test distinguishes the prohibited pseudo-gradient from the declared objective.
+- Path coverage (master §32 list, extended): reset-gate derivatives with **off-diagonal $U_n$ mass** (all three $W/U/b$ per layer), update-gate derivatives, candidate derivatives, layer-1-only chains (L1 events), layer-2 chains, the layer-2→layer-1 cross-layer path (perturb $W^{(2)}_\cdot$ and $U^{(2)}_\cdot$; layer-1 gradient components must be nonzero and FD-matching), readout updates, bias updates.
+- Sign correctness: the sabotage suite flips (a) the residual sign in one head, (b) one adjoint sign in (C.5); the EGC tests must fail on both.
+- Historical-weight usage: after emitting an event, forcibly update all parameters (Adam step), then apply the event: VP's computed $G$ must be **bit-identical** to the pre-update computation **and** must equal the FD at the emission point (not the current point); EGC-A's must differ from both. A test that cannot distinguish A from VP fails.
+- Non-circularity: no assertion inside the FD reference; the FD function returns values, the test compares them (master §32 last requirement).
+
+### §F.4 Multi-window and snapshot tests
+
+- §C.6 protocol at two window lengths; truncation diagnostic reported.
+- Snapshot coexistence: run one BPTT window update between an event's emission and application (VP): the chain must still use emission versions while the applied update lands on current parameters; refcounts and generation counters must reconcile exactly.
+- COW under forced updates: emit two events pinning the same generation; apply an update; verify both events still read the old generation, the live parameters read the new generation, and release accounting closes.
+
+### §F.5 Event lifecycle tests (master §33)
+
+1. Emission binding: each event's record carries the correct $t_{\text{pred}}$, target values, and source states (verified against a shadow recomputation).
+2. Delayed events use the correct emission record (no cross-event aliasing; stress with 1,000 randomized events).
+3. Deadline and latency respected: $t_{\text{applied}} \ge t_{\text{app}}$, within the processing step.
+4. Closure identity $\text{fired} = \text{applied} + \text{discarded} + \text{pending}$ asserted after every token across a stress run.
+5. No duplicate application (per-event applied flag + full ledger scan), no premature application, no event loss (every id resolves), no leaked pin handles (refcount zero at end), no use-after-free (pinned storage immutable and refcount-protected), exactly-once releases (double release is counted invalid and changes nothing).
+6. Transactional release (repairs master §19): validate version/refcount → mutate refcount only if valid → free storage if appropriate → mark handle released only after success → count successful vs invalid vs duplicate separately. All five stages individually tested, including failed-release leaves-handle-unmarked.
+7. Cap and overflow behavior: pending-cap overflow drops the new event with reason code (D10); deadline expiry discards with reason code; both counted and surfaced.
+
+### §F.6 Train/evaluation separation (master §34)
+
+- Complete state fingerprint (SHA-256 over parameters, optimizer moments, hidden states, event queues, histograms, thresholds, event counters, version-store state, saved records, streaming statistics) captured before and after every evaluation; must be identical.
+- Aliasing regression: mutate every array returned by the evaluation path; verify the training state is unchanged (copy semantics).
+- Evaluation uses fresh states per validation episode (O-5) and its own buffers; evaluation op counts are tagged `eval` and excluded from training throughput.
+
+### §F.7 Memory tests (master §35)
+
+- Category registry: every tracked structure is registered exactly once; the registry itself asserts no double counting (repairs master §18 double-count).
+- Historical peaks are stored in a separate report field and never summed into current live memory.
+- Stability metadata: fixed arrays (§D.8); the test asserts the shape and that byte estimates derive from shapes, not observation counts.
+- Reservoirs/rings: preallocated NumPy arrays with declared capacity; byte count = capacity × itemsize; no Python lists of floats.
+- RSS: measured (`resource.getrusage`), reported separately from model-owned estimates.
+- Growth checkpoints: at every evaluation cadence (15,000 tokens), record current model bytes, EGC runtime bytes, ring bytes, live-version bytes, RSS — a growth table per run JSON.
+
+### §F.8 Operation-accounting tests (v1.1 — extended)
+
+- For a fixed short stream, recorded per-category totals must equal independently recomputed closed-form counts (integer-exact, tolerance zero), forward and backward, training and eval tags — now covering **all** categories of §E.3, including `rank1_add`, the loss/reduction ops (OC-7), the optimizer ops (OC-8), and the reporting ops (OC-9).
+- `mm_mac` must contain no vector dots or norms (those go to `vec_dot`/`vec_reduce`) — the master §17 mixed-category defect is explicitly tested against.
+- The steady-state `vec_dot` count must be exactly zero (OC-11); any occurrence is a defect.
+- The v1.0 Appendix-B tautology is replaced by real requirement assertions (Appendix B): $K_{\text{main}} \ge K_{\min} = 65$; $K_{\text{diag}} < K_{\min}$ (documented structural limitation); gate-band ordering $1/65 < 3/65 < 1/8 < 1/2$; coverage $(T_w - 64)/T_w = 0.5$ at $T_w = 128$ and $0.75$ at $T_w = 256$; the trap zone $[3/65,\ 1/8]$ is non-empty.
+
+### §F.9 Driver/aggregator integrity tests
+
+- Configuration identity: every nested field compared; mismatch ⇒ run refused.
+- `--only`/`--phase` refusal counting (§F.0.5).
+- Aggregator: exact source-hash enforcement, run-set completeness (exactly the expected standard runs), and rows failing the FLOPs-consistency check are **excluded** from comparison tables and listed separately (repairs master §20 flag-but-include behavior).
+
+---
+
+## §G Copy-64 pilot
+
+### §G.1 Task definition (unchanged)
+
+Exactly master §14/§36: episodes [64 content | delimiter | 64 content], content IDs uniform from {0…7}, delimiter ID 8, mask active only on the 64 answer positions, validation = 40 episodes = 5,160 tokens = 2,560 scored positions, metrics `acc65`, `acc8`, `pvalid` with their Stage 2.5.2 definitions. Nothing about the benchmark is altered for the GRU.
+
+### §G.2 Reference points (all script-verified)
+
+| Reference | Value | Meaning |
+|---|---:|---|
+| Uniform-65 sampling, `acc65` | 0.015385 | pure chance |
+| 3× uniform chance | 0.046154 | minimum "beyond chance" evidence |
+| Constant predictor, `acc65` | 0.125000 | **any** fixed symbol scores 1/8 on uniform content — a trivial policy |
+| `acc8` chance | 0.125000 | 1/8 |
+| `pvalid`, uniform-65 model | 0.123077 | 8/65 |
+| Clear delayed-recall marker | 0.500000 | "clearly beyond trivial" |
+
+**The 0.125 trap.** The old tanh BPTT's final `acc65` of 0.127 ± 0.006 (master §13) is statistically indistinguishable from the constant-predictor reference. A GRU pilot that lands near 0.125 has learned the marginal symbol distribution, **not** delayed recall. Every pilot conclusion must therefore be stated against both references, and 0.5 is used as the "clearly beyond trivial" marker. Note the ordering $1/65 < 3/65 < 1/8 < 1/2$ and that the zone $[3/65,\ 1/8]$ is non-empty (Appendix B asserts this): scores there are above uniform chance but at or below the trivial constant-symbol policy.
+
+### §G.3 BPTT window selection (v1.1 — corrected coverage; master §37)
+
+**Two distances (§D.7).** The benchmark copy distance is 65 (content offset $k$ → answer offset $65+k$); the scored-target credit distance is **64** (the target $x_{t+1}$ of a scored position at episode offset $o$ repeats the content written at episode offset $o - 64$). Window coverage is governed by the credit distance: a scored position trains its write iff the write application at $t - 64$ lies inside the same tiled window, i.e., iff the position's intra-window offset is $\ge 64$. With arbitrary tiling the exact asymptotic fraction of usable scored positions covered is $(T_w - 64)/T_w$ (the scored offsets equidistribute over intra-window offsets because $\gcd(129, T_w) = 1$ for $T_w \in \{128, 256\}$; Appendix B verifies this exhaustively over 2,560 episodes).
+
+| $T_w$ | Coverage $(T_w-64)/T_w$ | Cost per token |
+|---|---:|---|
+| 128 | 0.5000 | equal (see below) |
+| 129, episode-aligned | 1.0000 (all same-episode writes in-window; the offset-128 target remains cross-episode) | equal |
+| **256 (chosen)** | **0.7500** | equal |
+
+$T_w = 64$ — the old setting — has coverage $(64-64)/64 = 0$: it cannot connect any scored position to its write. Backward work per token is $\Theta(1)$ in $T_w$ under window tiling (each token belongs to exactly one window), so $T_w = 256$ costs the same per token as 128 while halving the uncovered fraction (25% vs 50% of usable scored positions train the read-out mechanism only, from the frozen carry); it also spans ≈ 2 episodes, matching the continuous-stream training condition, and it is one of the two candidates master §37 names. The episode-aligned $T_w = 129$ variant (100% coverage of same-episode writes) is retained in the escalation grid (§G.6) rather than as the default, because defaulting to episode-aligned windows would make every window start at an episode boundary — a systematically special carry distribution. Window alignment policy is O-4; the boundary-objective question is O-8 (owner approval required, §G.5).
+
+### §G.4 Pilot protocol (v1.1 amendments marked)
+
+- **System:** GRU + BPTT only, seed 1, single run. The pilot runs only after the §G.5 implementation preconditions are met.
+- **Budget:** 120,000 training tokens — deliberately identical to the main-comparison candidate budget so that, if the pilot and its correctness gates pass, the run can stand as the seed-1 BPTT arm of the equal-budget comparison without rerunning. ESTIMATE of cost: order 0.5–3 minutes of dense compute on a desktop-class CPU (§E.3); the measured wall-clock and throughput are recorded in the run JSON; laptop timing is a separate later measurement.
+- **Initialization (D13):** `Generator(PCG64(seed))`; Xavier-uniform $\mathcal{U}(\pm\sqrt{6/(\text{fan}_{\text{in}}+\text{fan}_{\text{out}})})$ drawn in the locked order $W^{(1)}_r, U^{(1)}_r, W^{(1)}_z, U^{(1)}_z, W^{(1)}_n, U^{(1)}_n$, then the layer-2 six, then $V_1, V_{14}, V_2, V_{24}, C$; $b^{(\ell)}_z = \mathbf{1}$ (no draw), $b^{(\ell)}_r = b^{(\ell)}_n = 0$, head biases 0. Rationale for $b_z = +1$: $z$ is the keep gate, so $\sigma(1) \approx 0.73$ gives the untrained state a multi-step half-life instead of the ~1-step half-life of $b_z = 0$; this is the standard keep/forget-gate bias heuristic transposed to this convention, and it is a hypothesis to be validated by the pilot, not an assumption of success (O-10). The identical draw sequence must reproduce bit-identical initial parameters for all three systems at a given seed (tested, §F.3/§G.4 fingerprint).
+- **Optimizer:** Adam, lr $10^{-3}$ (D12, O-2). No clipping (D14).
+- **Streams (D16):** training episodes from `Generator(PCG64(1001))` (seed 1); **the training stream materializes 120,004 tokens (budget + 4; the last 4 are target-only, §C.5a)**; validation from `Generator(PCG64(12345))`, fresh zero state per episode, all 129 tokens processed, 64 scored per episode (O-5, O-7).
+- **Cadence:** evaluation every 15,000 streamed tokens → 8 evaluations; final partial window trains on its actual length so exactly 120,000 tokens are trained.
+- **Recorded per checkpoint:** `acc65`, `acc8`, `pvalid`, window-gradient norms, loss terms, RSS, memory growth table (§F.7), wall-clock, tokens/s, op-category counters (§E.3), extension-cell counters (D16).
+
+### §G.5 Implementation preconditions and acceptance criteria (v1.1 — review correction 6)
+
+**Preconditions (all required before any implementation or run).**
+
+1. This revised specification (v1.1) passes independent review (ChatGPT).
+2. **Owner approval of the changed BPTT boundary objective (O-8):** frozen-leaf TBPTT is a new declared objective; its continuity with the Stage 2.5.2 carry-correction objective is UNVERIFIABLE (§C.5, §0.4).
+3. Owner confirmation of the declared defaults for the pilot-critical open items O-4, O-5, O-7, O-10, O-12 (§0.2) — each is a new choice, not a transcription.
+
+**Gate 0 — correctness (must pass before Gate 1 is interpreted at all).** Every registered test passes; `registered == executed == passed`; no silent skips; §F.2 worst relative error ≤ $10^{-4}$ with ≥ 99% of entries ≤ $10^{-6}$; all §F.3–§F.9 suites green. Correctness and capability are reported as separate sections and never mixed.
+
+**Gate 1 — learning signal (single seed, 120k tokens).** Let $\mu_3$ = mean `acc65` over the last three evaluations (evaluations 6–8 of 8). The four references: uniform-65 chance $1/65 \approx 0.015385$; three-times-chance $3/65 \approx 0.046154$; constant-symbol predictor $0.125$; clear delayed-recall marker $0.5$. The five outcome bands below are **mutually exclusive and exhaustive over $\mu_3 \in [0, 1]$**; boundary values are assigned to the more conservative band. The trend modifier (rising = `acc65` strictly increasing across the last three evaluations) is **reported in every band but never changes the band or the action** — no outcome requires a rising trend to be interpretable, so every result, including non-rising ones, has a defined disposition.
+
+| Band | Condition on $\mu_3$ | Reading | Action |
+|---|---|---|---|
+| G1-A Strong success | $\mu_3 \ge 0.5$ | Clear delayed-recall signal | Proceed to GRU-EGC derivation and implementation per plan; report curves. |
+| G1-B Above-constant | $0.125 < \mu_3 < 0.5$ | Above the best trivial policy — genuine learning evidence, below the clear marker | Proceed to GRU-EGC derivation and implementation per plan; report curves and trend. |
+| G1-C **Trap zone** | $0.046154 \le \mu_3 \le 0.125$ | Above $3\times$ uniform chance **but at or below the trivial constant-symbol predictor — not evidence of delayed recall** | Run the §G.6 escalation grid; EGC spec-level work may continue; EGC implementation gated on the grid outcome and an explicit reviewer decision. |
+| G1-D Marginal | $0.02 < \mu_3 < 0.046154$ | Below $3\times$ uniform chance | Run the §G.6 escalation grid; EGC spec-level work may continue; EGC implementation gated on the grid outcome and an explicit reviewer decision. |
+| G1-E At-chance flat | $\mu_3 \le 0.02$ | Indistinguishable from uniform chance | Record the **negative result** (preserved verbatim): "GRU+BPTT did not learn delayed copying beyond the constant-predictor regime at 120k tokens, seed 1, $T_w = 256$." Run the §G.6 grid once. If still at chance, EGC derivation proceeds only after an explicit reviewer decision, with the stated expectation that local delayed updates are a strictly weaker training signal than truncated BPTT. |
+
+Every result in G1-C — including any value in $(0.046154,\ 0.125)$ and the value exactly $0.125$ — must be reported as "above uniform chance, at or below the constant-symbol predictor; not evidence of recall" in every table and summary; a value in $(0.125,\ 0.5)$ must be reported as "above the constant-symbol predictor, below the clear-recall marker". `acc8` and `pvalid` are monitored in parallel: `pvalid` above 0.123 with `acc8` above 0.125 indicates valid-symbol concentration before any correct recall — reported as diagnostics, never as success.
+
+### §G.6 Pre-declared escalation grid (only if Gate 1 lands in G1-C, G1-D, or G1-E)
+
+Four runs, seed 1, 120k tokens each, BPTT only, declared **before** execution and reported as diagnostics (never merged into the equal-budget comparison): lr in $\{3 \times 10^{-4},\ 3 \times 10^{-3}\}$ × window in {tiled $T_w = 256$, episode-aligned $T_w = 129$}. If any cell reaches the G1-B condition or higher, that configuration becomes the documented comparison configuration; otherwise the negative result stands with all four runs preserved.
+
+### §G.7 What the pilot does not establish
+
+One seed; no EGC system; no laptop measurement; no generalization beyond Copy-64; no claim about EGC-A/VP; **no continuity with any Stage 2.5.2 behavior** (§0.4). A successful pilot says only: the backbone can be trained by truncated BPTT under this configuration, and the correctness gates held. A failed pilot is a preserved negative result, not a stage cancellation (master §3, §38).
+
+---
+
+## §H Deferred work and planned implementation artifacts
+
+- **Planned files (to be created only after spec approval and the §G.5 preconditions):** `scripts/egc_nn260.py` (architecture + BPTT + EGC-A + EGC-VP), `scripts/test_stage260.py` (registry per §F.0), `scripts/run_stage260.py`, `scripts/aggregate_stage260.py`, `download/stage260_runs/`. Nothing has been written yet.
+- **Equal-budget comparison (after EGC tests pass):** 3 systems × 3 seeds on Copy-64, 120k tokens, identical streams/init/cadence/metrics; reporting per master §39 (per-seed finals, mean ± sd, curves, operation categories, matrix MACs, vector reductions, wall-clock, throughput, measured RSS, itemized memory, snapshot costs, event ledger, non-finite events, failures, source hashes, complete configurations). Diagnostics (e.g., a $K = 32$ arm, the escalation grid) stay in a separate namespace. **No cross-stage comparability to Stage 2.5.2 is claimed (§0.4); historical Stage 2.5.2 numbers are context only.**
+- **NTP and Shakespeare:** out of scope for the first Stage 2.6 implementation. The architecture and derivations here are task-agnostic; those tasks differ only in masks, streams, and vocabulary policy (Shakespeare: policy A, 62 active classes, and the unigram-baseline target-alignment defect of master §15 must be fixed when ported). Deferred to a later specification increment.
+
+---
+
+## Appendix A — Coverage map to master §42
+
+| Required item | Where |
+|---|---|
+| A. Exact architecture, gate/bias conventions, shapes, heads, parameter list, checked count | §A.1–§A.5, script Appendix B |
+| B. Forward derivation, both layers, heads, losses, shapes | §B.1–§B.5, (A.1)–(A.4), (B.5)–(B.9) |
+| C. Full BPTT derivatives, temporal + cross-layer + head gradients, TBPTT boundary convention, exact window/update timeline, snapshots, declared objective | §C.1–§C.4, §C.5, §C.5a, §C.6 |
+| D. EGC local Jacobians (corrected reset-gate forms), gate derivatives, cross-layer, L1/L2/CE paths, sign convention, records, declared A-vs-VP objectives, credit-span indexing | §D.1–§D.10 |
+| E. Parameter count/bytes, activation bytes, snapshot requirements, VP memory, complete operation accounting | §E.1–§E.5 |
+| F. Forward / FD / EGC / multi-window / snapshot / lifecycle / memory / op-accounting tests | §F.1–§F.9 (plus infrastructure §F.0) |
+| G. Pilot budget, window, init/seeds, validation protocol, chance baselines, exhaustive acceptance criteria, implementation preconditions | §G.1–§G.7 |
+| Explicit assumptions, uncertain areas, and source-unavailability provenance | §0.2 (O-1…O-12), §0.3, §0.4, §D.7 |
+| Approval gate respected (no experiment code, no runs) | Document header, §G.5, §H |
+
+## Appendix B — Verification script listing
+
+The script below (`scripts/verify_stage26_counts.py`) generates and asserts every number quoted in this document. It contains no learning code; its only operations are integer/float arithmetic on declared constants. The v1.0 tautological assertion (`K >= delay+1 or K < delay+1`) has been replaced by real requirement assertions, and the corrected credit-span indexing, coverage values, Gate-1 band ordering, and complete operation accounting are all asserted.
+
+```python
+#!/usr/bin/env python3
+"""Stage 2.6 pre-implementation verification (spec v1.1, 2026-11-30).
+
+Independent parameter-count and design-arithmetic checks for the REVISED
+Stage 2.6 GRU specification. This script contains no learning code and is
+not part of the experiment implementation. Every number quoted in
+stage26_gru_spec.md (v1.1) is recomputed and asserted here so it can be
+audited. The only operations performed are integer/float arithmetic on
+declared constants; nothing is trained, generated, or measured.
+
+v1.1 changes vs the v1.0 listing:
+  * corrected Copy-64 credit-span indexing (K_min = 65, coverage
+    (T_w - 64)/T_w) with an exhaustive per-position derivation check;
+  * the v1.0 tautological assertion `K >= delay+1 or K < delay+1` is
+    replaced by real requirement assertions;
+  * complete operation accounting per section E.3 conventions OC-1..OC-11
+    (rank1_add, loss/reduction ops, optimizer ops, reporting ops);
+  * EGC per-event costs for VP (fast path) and A (with span recompute);
+  * Gate-1 band ordering assertions (exhaustive, trap zone non-empty).
+"""
+import math
+
+H = 128          # hidden dimension, both layers
+I1 = 65          # layer-1 input dimension (one-hot token)
+I2 = 128         # layer-2 input dimension (layer-1 hidden state)
+OUT = 65         # token-space output width of token heads (Stage 2.5.2 convention)
+B = 8            # float64 bytes per scalar
+
+
+def gru_layer_count(I):
+    """3 gates x (input matrix + recurrent matrix + joint bias)."""
+    per_gate = H * I + H * H + H
+    return 3 * per_gate
+
+
+def head_count(rows, cols):
+    return rows * cols + rows
+
+
+# ---------------------------------------------------------------- parameters
+n_L1 = gru_layer_count(I1)
+n_L2 = gru_layer_count(I2)
+heads = {"V1": (OUT, H), "V14": (OUT, H), "V2": (H, H), "V24": (H, H), "C": (OUT, H)}
+n_heads = sum(head_count(r, c) for r, c in heads.values())
+n_total = n_L1 + n_L2 + n_heads
+
+assert n_L1 == 74_496, n_L1
+assert n_L2 == 98_688, n_L2
+assert n_heads == 58_179, n_heads
+assert n_total == 231_363, n_total
+print(f"[params] L1={n_L1}  L2={n_L2}  heads={n_heads}  GRU={n_L1+n_L2}  TOTAL={n_total}")
+print(f"[params] float64 parameter bytes = {n_total * B} ({n_total*B/2**20:.4f} MiB)")
+print(f"[params] Adam m+v state bytes    = {2 * n_total * B} ({2*n_total*B/2**20:.4f} MiB)")
+
+# ------------------------------------------------------- Copy-64 task math
+L = 64
+EP = 2 * L + 1
+assert EP == 129
+assert 40 * EP == 5160 and 40 * L == 2560
+copy_distance = L + 1      # content offset k reappears at answer offset 65+k (benchmark name)
+assert copy_distance == 65
+print(f"[task] episode={EP} tokens; validation 40x{EP}=5160 tokens, 40x{L}=2560 scored")
+print(f"[task] benchmark copy distance (content k -> answer 65+k) = {copy_distance} steps")
+
+# ------------------------- scored-position credit indexing (v1.1 correction)
+# Losses (B.6)-(B.8) target x[t+1]; mask (B.5) scores episode offsets 65..128.
+scored = list(range(65, 129))                # 64 scored positions per episode
+write_of = {}
+for o in scored:
+    tgt_off = o + 1                          # target token sits at episode offset o+1
+    if tgt_off <= 128:
+        write_of[o] = tgt_off - 65           # answer token at tgt_off repeats content (tgt_off-65)
+    else:
+        write_of[o] = None                   # o = 128: next episode's first token; no same-episode write
+assert set(write_of) == set(range(65, 129))
+assert write_of[128] is None
+for o in range(65, 128):
+    assert write_of[o] == o - 64, (o, write_of[o])
+    assert 1 <= write_of[o] <= 63            # content symbol 0 is never a scored target (delimited)
+distances = {o - w for o, w in write_of.items() if w is not None}
+assert distances == {64}, distances
+credit_distance = 64
+K_MIN = credit_distance + 1                  # inclusive chain must contain the write application
+assert K_MIN == 65
+print(f"[task] scored-position credit distance = {credit_distance} (target x[t+1] shift); "
+      f"K_min = inclusive chain covering the write = {K_MIN}")
+
+# ------------------------------------------- BPTT window coverage (corrected)
+def empirical_coverage(Tw, episodes=2560):
+    """Write-inside-window fraction over usable scored positions (pure index arithmetic)."""
+    inside = total = 0
+    for m in range(episodes):
+        for o in scored:
+            if write_of[o] is None:
+                continue
+            t = EP * m + o
+            w = t - credit_distance          # stream position of the same-episode write
+            total += 1
+            s = Tw * (t // Tw)               # window containing t
+            if s <= w <= s + Tw - 1:
+                inside += 1
+    return inside / total
+
+for Tw in (128, 256):
+    exact = (Tw - credit_distance) / Tw
+    emp = empirical_coverage(Tw)
+    assert abs(exact - {128: 0.5, 256: 0.75}[Tw]) < 1e-12, (Tw, exact)
+    assert abs(emp - exact) < 1e-9, (Tw, emp, exact)
+    print(f"[tbptt] T_w={Tw}: write-inside-window coverage = (T_w-64)/T_w = {exact:.4f} "
+          f"(empirical over 2560 episodes: {emp:.6f})")
+print("[tbptt] T_w=129 episode-aligned: every scored position has intra-window offset >= 65 > 64 "
+      "-> coverage 1.0000 for same-episode writes (offset-128 target remains cross-episode)")
+
+# ------------------------------- chain-length requirement assertions (real)
+K_MAIN = 96    # recommended main comparison (D9)
+K_DIAG = 32    # inherited-style diagnostic (O-11)
+assert K_MAIN >= K_MIN, (K_MAIN, K_MIN)      # approved requirement: main K reaches the write cell
+assert K_DIAG < K_MIN, (K_DIAG, K_MIN)       # documented structural limitation of the diagnostic
+print(f"[egc] K_MAIN={K_MAIN} reaches the write cell with margin {K_MAIN-K_MIN}; "
+      f"K_DIAG={K_DIAG} cannot reach it (margin {K_DIAG-K_MIN}) -- documented, testable hypothesis")
+
+# ----------------------------------------------------- reference points / gates
+p_u65 = 1 / 65
+assert abs(p_u65 - 0.015385) < 1e-6
+assert abs(3 * p_u65 - 0.046154) < 1e-6
+assert abs(1 / 8 - 0.125) < 1e-12
+assert abs(8 / 65 - 0.123077) < 1e-6
+bands = [0.02, 3 * p_u65, 1 / 8, 0.5]
+assert all(a < b for a, b in zip(bands, bands[1:])), bands   # Gate-1 bands ordered, disjoint, exhaustive
+assert 3 * p_u65 < 1 / 8                                     # the 0.125 trap zone is non-empty
+print(f"[refs] uniform-65 acc65 = {p_u65:.6f}; 3x-chance = {3*p_u65:.6f}; "
+      f"constant-predictor = {1/8:.6f}; clear marker = 0.5")
+print(f"[refs] trap zone [3x-chance, 1/8] = [{3*p_u65:.6f}, {1/8:.6f}] -- non-empty; "
+      f"results there are NOT evidence of recall")
+print(f"[refs] acc8 chance = {1/8:.6f}; pvalid uniform = {8/65:.6f}")
+
+# ----------------------------- canonical operation accounting (E.3, OC-1..OC-11)
+fwd_mm_L = lambda I: 3 * H * I + 3 * H * H          # 3 input gemv + 3 recurrent gemv
+fwd_ewadd_L, fwd_ewmul_L, fwd_div_L, fwd_nonlin_L = 10 * H, 5 * H, 2 * H, 3 * H
+bwd_mm_L = lambda I: 4 * H * H + 3 * H * I          # U_n^T x2, U_z^T, U_r^T + W_r^T, W_z^T, W_n^T
+bwd_rank_L = lambda I: 3 * H * I + 3 * H * H        # outer products == their accumulations (OC-5)
+bwd_ewmul_L, bwd_ewadd_L = 12 * H, 12 * H           # 11H adjoint products + 1H cache recompute (OC-4)
+
+assert fwd_mm_L(I1) == 74_112 and fwd_mm_L(I2) == 98_304
+assert bwd_mm_L(I1) == 90_496 and bwd_mm_L(I2) == 114_688
+assert bwd_rank_L(I1) == 74_112 and bwd_rank_L(I2) == 98_304
+assert (fwd_ewadd_L, fwd_ewmul_L, fwd_div_L, fwd_nonlin_L) == (1280, 640, 256, 384)
+assert (bwd_ewmul_L, bwd_ewadd_L) == (1536, 1536)
+
+head_mm = 3 * OUT * H + 2 * H * H                   # V1,V14,C + V2,V24 (fwd gemv == bwd adjoint)
+head_rank = head_mm                                  # 5 outer products == 5 accumulations
+head_bias = 3 * OUT + 2 * H                          # 451 bias elements
+assert head_mm == 57_728 and head_bias == 451
+# heads forward per position (OC-7)
+hf_ewadd = head_bias + OUT + (2 * OUT + 2 * H)       # biases + softmax subtract-max + residuals
+hf_ewmul = 2 + (2 * OUT + 2 * H) + 4 + 4             # CE negate+mask + squares + x1/2 + masks
+hf_div, hf_nonlin, hf_reduce = OUT, OUT + 1, 2 + 4   # softmax div / exp+log / max,sum + 4 loss sums
+assert (hf_ewadd, hf_ewmul, hf_div, hf_nonlin, hf_reduce) == (902, 396, 65, 66, 6)
+# heads backward per position
+hb_mm, hb_rank = head_mm, head_rank
+hb_ewadd = OUT + (2 * OUT + 2 * H) + OUT + (2 * OUT + 2 * H) + 5 * H + H
+hb_ewmul = 2 * OUT + 2 * H
+assert (hb_ewadd, hb_ewmul) == (1670, 386)
+
+tok_mm_fwd = fwd_mm_L(I1) + fwd_mm_L(I2) + head_mm
+tok_mm_bwd = bwd_mm_L(I1) + bwd_mm_L(I2) + head_mm
+tok_rank = bwd_rank_L(I1) + bwd_rank_L(I2) + head_rank
+tok_ewadd = 2 * fwd_ewadd_L + hf_ewadd + 2 * bwd_ewadd_L + hb_ewadd
+tok_ewmul = 2 * fwd_ewmul_L + hf_ewmul + 2 * bwd_ewmul_L + hb_ewmul
+tok_div = 2 * fwd_div_L + hf_div
+tok_nonlin = 2 * fwd_nonlin_L + hf_nonlin
+tok_reduce = hf_reduce
+assert tok_mm_fwd == 230_144 and tok_mm_bwd == 262_912 and tok_rank == 230_144
+assert (tok_ewadd, tok_ewmul, tok_div, tok_nonlin, tok_reduce) == (8204, 5134, 577, 834, 6)
+mac_equiv = tok_mm_fwd + tok_mm_bwd + tok_rank
+assert mac_equiv == 723_200
+print(f"[ops] per token: mm fwd={tok_mm_fwd} bwd={tok_mm_bwd}; rank1_mul={tok_rank}; "
+      f"rank1_add={tok_rank}; MAC-equiv={mac_equiv}")
+print(f"[ops] per token elementwise: ew_add={tok_ewadd} ew_mul={tok_ewmul} div={tok_div} "
+      f"nonlinear={tok_nonlin} vec_reduce={tok_reduce}; vec_dot=0 (OC-11); control excluded (OC-10)")
+
+tok = 120_000
+tot = mac_equiv * tok
+assert tot == 86_784_000_000
+n_windows = -(-tok // 256)
+assert n_windows == 469 and 468 * 256 == 119_808 and tok - 468 * 256 == 192
+print(f"[ops] 120k-token BPTT run = {tot:.4e} MAC-equivalents (dense mm + rank1_mul)")
+print(f"[ops]   rank1_add={tok_rank*tok:.4e}  ew_add={tok_ewadd*tok:.4e}  ew_mul={tok_ewmul*tok:.4e}  "
+      f"div={tok_div*tok:.4e}  nonlinear={tok_nonlin*tok:.4e}  vec_reduce={tok_reduce*tok:.4e}")
+adam_mul, adam_add, adam_div, adam_nl = 5 * n_total, 3 * n_total, n_total, n_total
+assert (adam_mul, adam_add, adam_div, adam_nl) == (1_156_815, 694_089, 231_363, 231_363)
+print(f"[ops] Adam per window (OC-8) x{n_windows}: ew_mul={adam_mul*n_windows:.4e} "
+      f"ew_add={adam_add*n_windows:.4e} div={adam_div*n_windows:.4e} nonlinear={adam_nl*n_windows:.4e}")
+print(f"[ops] grad-norm reporting per window (OC-9) x{n_windows}: ew_mul={n_total*n_windows:.4e} "
+      f"vec_reduce={n_total*n_windows:.4e} nonlinear={28*n_windows:.4e}")
+ext_cells = 4 * n_windows
+ext_mac = ext_cells * fwd_mm_L(I1)
+print(f"[ops] lookahead extension (D16): {ext_cells} layer-1-only forward cells = "
+      f"{ext_mac:.4e} MAC-equiv ({ext_mac/tot*100:.3f}% of run total)")
+evals = 8 * 5160 * tok_mm_fwd
+print(f"[ops] 8 validation passes (forward mm only) = {evals:.4e} MAC-equivalents "
+      f"(+ softmax/loss canonical ops per position, argmax reduce per position)")
+
+# ------------------------------------------------------------ EGC structures
+d_max, dA_max = 4, 16     # inherent target delays {1,4}; randomized deadline delay max
+step_bytes = 4 * H * B + 2 + 5 * H * B   # L1: r,z,n,h_prev + token id; L2: r,z,n,h_prev,h_in
+assert step_bytes == 9_218
+for K in (K_MAIN, K_DIAG):
+    D = K + d_max + dA_max + 8
+    print(f"[egc] K={K}: ring depth D={D} slots, ring bytes={D*step_bytes} "
+          f"({D*step_bytes/2**20:.3f} MiB)")
+
+l1_chain = bwd_mm_L(I1) + bwd_rank_L(I1)          # 164,608 MAC-equiv per chain step (layer 1)
+l2_chain = bwd_mm_L(I2) + bwd_rank_L(I2)          # 212,992 MAC-equiv per chain step (layer 2)
+l1_head, l2_head = OUT * H, H * H                 # head adjoint matvec (== its rank1 pair)
+l1_recompute = fwd_mm_L(I1)                        # span recompute per step, layer 1 only
+l2_recompute = fwd_mm_L(I1) + fwd_mm_L(I2)         # span recompute per step, both layers
+K = K_MAIN
+vp_l1 = K * l1_chain + l1_head
+vp_l2 = K * (l1_chain + l2_chain) + l2_head
+a_l1 = vp_l1 + K * l1_recompute + l1_head
+a_l2 = vp_l2 + K * l2_recompute + l2_head
+assert (K * l1_chain, K * (l1_chain + l2_chain)) == (15_802_368, 36_249_600)
+assert (K * l1_recompute, K * l2_recompute) == (7_114_752, 16_551_936)
+print(f"[egc] per-event MAC-equiv at K={K}: VP L1={vp_l1:.4e} L2={vp_l2:.4e} CE={vp_l2 - l2_head + l1_head:.4e}; "
+      f"A L1={a_l1:.4e} L2={a_l2:.4e} CE={a_l2 - 2*l2_head + 2*l1_head:.4e} (A adds the span recompute)")
+adam_L1 = n_L1 + (OUT * H + OUT)
+adam_L2 = n_L1 + n_L2 + (H * H + H)
+adam_CE = n_L1 + n_L2 + (OUT * H + OUT)
+assert (adam_L1, adam_L2, adam_CE) == (82_881, 189_696, 181_569)
+print(f"[egc] sparse-Adam affected elements per applied event (D17): L1={adam_L1} L2={adam_L2} CE={adam_CE}")
+
+ver_bytes = (3 * OUT * H + 11 * H * H) * B   # V1,V14,C + V2,V24 + U1x3,U2x3,W2x3
+assert ver_bytes == 1_641_472, ver_bytes
+print(f"[egc] VP version generation: 14 chain-read stores, {ver_bytes} B = {ver_bytes/2**20:.3f} MiB")
+print(f"[egc] analytic live-version bound with 32 pending events: "
+      f"{33*ver_bytes/2**20:.1f} MiB (worst case; expected far less; must be measured)")
+
+evt_unique = 4 * H * B + 8
+per_step = step_bytes + (3 * OUT + 2 * H) * B + 2 * H * B   # cell + head cache + V2/V24 targets
+assert per_step == 14_874
+Tw = 256
+print(f"[mem] BPTT window T_w={Tw}: activation cache ~{per_step} B/step -> "
+      f"{per_step*Tw/2**20:.2f} MiB")
+print(f"[mem] per-event unique record <= ~{evt_unique} B; thresholds/histograms/stability < 10 KB (fixed arrays)")
+
+print("ALL ASSERTIONS PASSED")
+```
