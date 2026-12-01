@@ -1,0 +1,569 @@
+{
+ "phase": "gate0",
+ "results": [
+  {
+   "id": "F0-REG-1",
+   "group": "\u00a7F.0",
+   "status": "passed",
+   "seconds": 0.0,
+   "detail": {
+    "registry_size": 30,
+    "ids": [
+     "F0-REG-1",
+     "F0-SRC-2",
+     "F0-FDREF-3",
+     "F0-SAB-4",
+     "F0-DRV-5",
+     "F1-FWD-REF",
+     "F1-NEG-CTL",
+     "F2-FD-REDUCED",
+     "F2-FD-FULL",
+     "F2-MW-INV",
+     "F2-CARRY",
+     "F2-XLAYER",
+     "F2-UPD-BETW",
+     "F4-MW-1",
+     "F6-ISO-1a",
+     "F6-ISO-2",
+     "F6-ISO-3",
+     "F7-MEM-1a",
+     "F7-MEM-2",
+     "F7-MEM-5",
+     "F7-MEM-6a",
+     "F8-OPC-1",
+     "F8-OPC-3",
+     "F8-OPC-4",
+     "F8-OPC-5",
+     "F9-CFG-1",
+     "F9-DRV-1",
+     "F9-AGG-1",
+     "F9-AGG-2-pilot",
+     "F9-AGG-3-pilot"
+    ]
+   }
+  },
+  {
+   "id": "F0-SRC-2",
+   "group": "\u00a7F.0",
+   "status": "passed",
+   "seconds": 0.0,
+   "detail": {
+    "module": "egc_nn260.py",
+    "sha256": "f0157c0b4697c83ce66a77a5468ebbd5759a26ec21e9ddd00047d0560e0a0789"
+   }
+  },
+  {
+   "id": "F0-FDREF-3",
+   "group": "\u00a7F.0",
+   "status": "passed",
+   "seconds": 0.01,
+   "detail": {
+    "micro_loss": 3.04304973254286
+   }
+  },
+  {
+   "id": "F0-SAB-4",
+   "group": "\u00a7F.0",
+   "status": "passed",
+   "seconds": 1.171,
+   "detail": {
+    "sign_uz": {
+     "worst_rel": 1.2867384565562083,
+     "entries_over_worst_tol": 34
+    },
+    "drop_rpath": {
+     "worst_rel": 0.3019395641701054,
+     "entries_over_worst_tol": 33
+    },
+    "no_xlayer": {
+     "worst_rel": 1.9067675577820307,
+     "entries_over_worst_tol": 37
+    }
+   }
+  },
+  {
+   "id": "F0-DRV-5",
+   "group": "\u00a7F.0",
+   "status": "passed",
+   "seconds": 0.004,
+   "detail": {
+    "env_fields": [
+     "blas_env",
+     "cpu_count",
+     "machine",
+     "note",
+     "np_longdouble_eps",
+     "numpy",
+     "platform",
+     "python"
+    ]
+   }
+  },
+  {
+   "id": "F1-FWD-REF",
+   "group": "\u00a7F.1",
+   "status": "passed",
+   "seconds": 0.014,
+   "detail": {
+    "H128": {
+     "steps": 5,
+     "worst_abs_diff_vs_reference": 1.1102230246251565e-16
+    },
+    "H16": {
+     "steps": 5,
+     "worst_abs_diff_vs_reference": 1.1102230246251565e-16
+    },
+    "trivial_case": {
+     "z_expected": 0.7310585786300049,
+     "h_expected": 0.36552928931500245
+    }
+   }
+  },
+  {
+   "id": "F1-NEG-CTL",
+   "group": "\u00a7F.1",
+   "status": "passed",
+   "seconds": 0.0,
+   "detail": {
+    "reset_after": {
+     "max_abs_diff_vs_correct": 0.020076800289174274
+    },
+    "transposed_U": {
+     "max_abs_diff_vs_correct": 0.1266267530534915
+    },
+    "z_candidate": {
+     "max_abs_diff_vs_correct": 0.3756691276166309
+    }
+   }
+  },
+  {
+   "id": "F2-FD-REDUCED",
+   "group": "\u00a7F.2",
+   "status": "passed",
+   "seconds": 1.005,
+   "detail": {
+    "checked": 427,
+    "frac_le_1e-6": 1.0,
+    "worst_rel": 7.314420021445731e-09,
+    "worst_entry": "U1r[88]",
+    "worst_impl_over_fd_ratio": 1.0000000073144202
+   }
+  },
+  {
+   "id": "F2-FD-FULL",
+   "group": "\u00a7F.2",
+   "status": "passed",
+   "seconds": 156.481,
+   "detail": {
+    "checked": 2307,
+    "frac_le_1e-6": 1.0,
+    "worst_rel": 2.957246809840298e-07,
+    "worst_entry": "W2r[13238]",
+    "worst_impl_over_fd_ratio": 1.0000002957247685
+   }
+  },
+  {
+   "id": "F2-MW-INV",
+   "group": "\u00a7F.2",
+   "status": "passed",
+   "seconds": 0.011,
+   "detail": {
+    "b_gradient_bit_identical_under_A_perturbation": true,
+    "carry_perturbation_changes_objective": -4.197878572767544e-06
+   }
+  },
+  {
+   "id": "F2-CARRY",
+   "group": "\u00a7F.2",
+   "status": "passed",
+   "seconds": 0.512,
+   "detail": {
+    "carry_fd_worst_rel": 1.4167500208873752e-10,
+    "bit_identical_without_boundary_terms": true,
+    "fd_at_perturbed_carry": {
+     "checked": 427,
+     "frac_le_1e-6": 1.0,
+     "worst_rel": 4.831752516239972e-09,
+     "worst_entry": "b2n[10]",
+     "worst_impl_over_fd_ratio": 1.0000000048317526
+    }
+   }
+  },
+  {
+   "id": "F2-XLAYER",
+   "group": "\u00a7F.2",
+   "status": "passed",
+   "seconds": 0.3,
+   "detail": {
+    "fd_layer1": {
+     "checked": 220,
+     "frac_le_1e-6": 1.0,
+     "worst_rel": 7.531920148747186e-09,
+     "worst_entry": "U1r[113]",
+     "worst_impl_over_fd_ratio": 1.00000000405379
+    },
+    "sabotage_detected": 1.8119514693251881
+   }
+  },
+  {
+   "id": "F2-UPD-BETW",
+   "group": "\u00a7F.2",
+   "status": "passed",
+   "seconds": 0.529,
+   "detail": {
+    "checked": 427,
+    "frac_le_1e-6": 1.0,
+    "worst_rel": 9.005702884295256e-09,
+    "worst_entry": "W1r[97]",
+    "worst_impl_over_fd_ratio": 1.000000003846004
+   }
+  },
+  {
+   "id": "F4-MW-1",
+   "group": "\u00a7F.4",
+   "status": "passed",
+   "seconds": 0.52,
+   "detail": {
+    "tw8": {
+     "verdict": {
+      "checked": 40,
+      "frac_le_1e-6": 1.0,
+      "worst_rel": 1.1987916672976896e-09,
+      "worst_entry": "U1r[113]",
+      "worst_impl_over_fd_ratio": 1.0000000000940612
+     },
+     "truncation_diagnostic_max_abs": 0.04158779860433808,
+     "truncation_diagnostic_mean_abs": 0.008091018336200035
+    },
+    "tw16": {
+     "verdict": {
+      "checked": 40,
+      "frac_le_1e-6": 1.0,
+      "worst_rel": 9.82357125095659e-09,
+      "worst_entry": "U1r[103]",
+      "worst_impl_over_fd_ratio": 1.0000000010422265
+     },
+     "truncation_diagnostic_max_abs": 0.1075057357385889,
+     "truncation_diagnostic_mean_abs": 0.01382708271065643
+    }
+   }
+  },
+  {
+   "id": "F6-ISO-1a",
+   "group": "\u00a7F.6",
+   "status": "passed",
+   "seconds": 0.026,
+   "detail": {
+    "fingerprint": "c2218292a4d12030",
+    "identical": true,
+    "eval_ops_total": 1173528
+   }
+  },
+  {
+   "id": "F6-ISO-2",
+   "group": "\u00a7F.6",
+   "status": "passed",
+   "seconds": 0.051,
+   "detail": {
+    "returned_arrays_mutated": true,
+    "state_unchanged": true,
+    "metrics_reproducible": true
+   }
+  },
+  {
+   "id": "F6-ISO-3",
+   "group": "\u00a7F.6",
+   "status": "passed",
+   "seconds": 0.125,
+   "detail": {
+    "episode_states_zero": true,
+    "per_episode_q_bit_identical": true,
+    "eval_ops_tagged_separately": true
+   }
+  },
+  {
+   "id": "F7-MEM-1a",
+   "group": "\u00a7F.7",
+   "status": "passed",
+   "seconds": 0.0,
+   "detail": {
+    "pilot_live_bytes": 12239328,
+    "step_record_bytes": 12826,
+    "step_cache_bytes": 14874,
+    "entries": 9
+   }
+  },
+  {
+   "id": "F7-MEM-2",
+   "group": "\u00a7F.7",
+   "status": "passed",
+   "seconds": 0.0,
+   "detail": {
+    "live_after_free": 0,
+    "peak": 3807744,
+    "live_excludes_peak": true
+   }
+  },
+  {
+   "id": "F7-MEM-5",
+   "group": "\u00a7F.7",
+   "status": "passed",
+   "seconds": 0.0,
+   "detail": {
+    "rss": {
+     "rss_current_kb": 45696,
+     "rss_peak_kb": 61580
+    },
+    "model_live_bytes": 12239328
+   }
+  },
+  {
+   "id": "F7-MEM-6a",
+   "group": "\u00a7F.7",
+   "status": "passed",
+   "seconds": 0.207,
+   "detail": {
+    "growth_rows": [
+     {
+      "tokens_trained": 112,
+      "eval_index": 7,
+      "model_bytes": 160744,
+      "rss_current_kb": 45696,
+      "rss_peak_kb": 61580
+     },
+     {
+      "tokens_trained": 208,
+      "eval_index": 13,
+      "model_bytes": 160744,
+      "rss_current_kb": 45696,
+      "rss_peak_kb": 61580
+     },
+     {
+      "tokens_trained": 304,
+      "eval_index": 19,
+      "model_bytes": 160744,
+      "rss_current_kb": 45696,
+      "rss_peak_kb": 61580
+     },
+     {
+      "tokens_trained": 387,
+      "eval_index": 25,
+      "model_bytes": 160744,
+      "rss_current_kb": 45696,
+      "rss_peak_kb": 61580
+     }
+    ],
+    "n_evals": 4
+   }
+  },
+  {
+   "id": "F8-OPC-1",
+   "group": "\u00a7F.8",
+   "status": "passed",
+   "seconds": 0.208,
+   "detail": {
+    "train_closed": {
+     "mm_mac": 2801136,
+     "rank1_mul": 1424160,
+     "rank1_add": 1424160,
+     "vec_dot": 0,
+     "vec_reduce": 3022,
+     "ew_mul": 935706,
+     "ew_add": 788048,
+     "div": 127326,
+     "nonlinear": 142397
+    },
+    "eval_closed": {
+     "mm_mac": 3816960,
+     "rank1_mul": 0,
+     "rank1_add": 0,
+     "vec_dot": 0,
+     "vec_reduce": 8248,
+     "ew_mul": 228320,
+     "ew_add": 454576,
+     "div": 75848,
+     "nonlinear": 110160
+    },
+    "train_recorded": {
+     "mm_mac": 2801136,
+     "rank1_mul": 1424160,
+     "rank1_add": 1424160,
+     "vec_dot": 0,
+     "vec_reduce": 3022,
+     "ew_mul": 935706,
+     "ew_add": 788048,
+     "div": 127326,
+     "nonlinear": 142397
+    },
+    "eval_recorded": {
+     "mm_mac": 3816960,
+     "rank1_mul": 0,
+     "rank1_add": 0,
+     "vec_dot": 0,
+     "vec_reduce": 8248,
+     "ew_mul": 228320,
+     "ew_add": 454576,
+     "div": 75848,
+     "nonlinear": 110160
+    }
+   }
+  },
+  {
+   "id": "F8-OPC-3",
+   "group": "\u00a7F.8",
+   "status": "passed",
+   "seconds": 0.051,
+   "detail": {
+    "mm_sites": 4215,
+    "kinds_by_cat": {
+     "mm_mac": [
+      "matvec"
+     ],
+     "ew_add": [
+      "ew_add",
+      "ew_sub",
+      "vec_accum"
+     ],
+     "ew_mul": [
+      "ew_mul"
+     ],
+     "nonlinear": [
+      "nonlinear"
+     ],
+     "div": [
+      "div"
+     ],
+     "vec_reduce": [
+      "reduce"
+     ],
+     "rank1_mul": [
+      "outer"
+     ],
+     "rank1_add": [
+      "rank1_accum"
+     ]
+    }
+   }
+  },
+  {
+   "id": "F8-OPC-4",
+   "group": "\u00a7F.8",
+   "status": "passed",
+   "seconds": 0.208,
+   "detail": {
+    "train_vec_dot": 0,
+    "eval_vec_dot": 0,
+    "train_ops_total": 7645955
+   }
+  },
+  {
+   "id": "F8-OPC-5",
+   "group": "\u00a7F.8",
+   "status": "passed",
+   "seconds": 0.064,
+   "detail": {
+    "K_MIN": 65,
+    "bands": [
+     0.015384615384615385,
+     0.046153846153846156,
+     0.125,
+     0.5
+    ],
+    "coverage": {
+     "128": 0.5,
+     "256": 0.75
+    }
+   }
+  },
+  {
+   "id": "F9-CFG-1",
+   "group": "\u00a7F.9",
+   "status": "passed",
+   "seconds": 0.001,
+   "detail": {
+    "cases": {
+     "nested_value": "$.optimizer.lr: 0.001 != 0.0001",
+     "missing_field": "$.validation.episode_len: missing in actual",
+     "extra_field": "$.extra_top_level: missing in expected",
+     "type_change": "$.pilot.seed: 1 != '1'",
+     "list_element": "$.architecture.heads[0]: 'V1' != 'V9'"
+    }
+   }
+  },
+  {
+   "id": "F9-DRV-1",
+   "group": "\u00a7F.9",
+   "status": "passed",
+   "seconds": 0.064,
+   "detail": {
+    "refused_with_reasons": 29,
+    "gate_fail_on_refusal": true
+   }
+  },
+  {
+   "id": "F9-AGG-1",
+   "group": "\u00a7F.9",
+   "status": "passed",
+   "seconds": 0.0,
+   "detail": {
+    "enforced_hash": "f0157c0b4697c83c",
+    "rejected": 5
+   }
+  },
+  {
+   "id": "F9-AGG-2-pilot",
+   "group": "\u00a7F.9",
+   "status": "passed",
+   "seconds": 0.0,
+   "detail": {
+    "complete_set_accepted": true,
+    "incomplete_sets_rejected": 3
+   }
+  },
+  {
+   "id": "F9-AGG-3-pilot",
+   "group": "\u00a7F.9",
+   "status": "passed",
+   "seconds": 0.001,
+   "detail": {
+    "included": [
+     "stage26_pilot_seed1"
+    ],
+    "excluded": [
+     "tampered_row"
+    ],
+    "exclusion_reason": "train MAC-equiv 666955239 != expected 666954240"
+   }
+  }
+ ],
+ "counts": {
+  "registered": 30,
+  "executed": 30,
+  "passed": 30,
+  "failed": 0,
+  "refused": 0
+ },
+ "gate": "PASS",
+ "gate_rule": "registered == executed == passed AND refused == 0 (no silent skips; refusals are failures)",
+ "source_sha256": "f0157c0b4697c83ce66a77a5468ebbd5759a26ec21e9ddd00047d0560e0a0789",
+ "source_file": "egc_nn260.py",
+ "spec_version": "1.3.5",
+ "spec_sha256": "d931d3a16a68f1eac46eea347ee5ccdcbc70bc82efdd941d616b9b4e409422f6",
+ "environment": {
+  "python": "3.12.16",
+  "numpy": "2.1.3",
+  "platform": "Linux-5.10.134-013.15.kangaroo.al8.x86_64-x86_64-with-glibc2.41",
+  "machine": "x86_64",
+  "cpu_count": 2,
+  "blas_env": {
+   "OMP_NUM_THREADS": "1",
+   "OPENBLAS_NUM_THREADS": "1",
+   "MKL_NUM_THREADS": "1",
+   "NUMEXPR_NUM_THREADS": "1",
+   "VECLIB_MAXIMUM_THREADS": "1"
+  },
+  "np_longdouble_eps": 1.0842021724855044e-19,
+  "note": "sandbox execution environment \u2014 NOT the target laptop; no laptop-performance or offline-feasibility claim is made (spec \u00a7E.5, \u00a7G.7)"
+ },
+ "scope": "BPTT Gate 0 in-scope registry (\u00a7G.5): \u00a7F.0.1-5, \u00a7F.1, \u00a7F.2, F4-MW-1, F6-ISO-1a/2/3, F7-MEM-1a/2/5/6a, F8-OPC-1/3/4/5, F9-CFG-1, F9-DRV-1, F9-AGG-1, F9-AGG-2 (pilot), F9-AGG-3 (pilot)"
+}

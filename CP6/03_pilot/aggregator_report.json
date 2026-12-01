@@ -1,0 +1,29 @@
+{
+ "expected_source_sha256": "f0157c0b4697c83ce66a77a5468ebbd5759a26ec21e9ddd00047d0560e0a0789",
+ "expected_run_ids": [
+  "stage26_pilot_seed1"
+ ],
+ "rows": [
+  {
+   "run_id": "stage26_pilot_seed1",
+   "source_hash_ok": true,
+   "config_ok": true,
+   "flops_ok": true,
+   "tokens_trained": 120000,
+   "seed": 1,
+   "evals": 8,
+   "mu3": 0.1299479166666667,
+   "band": "G1-B",
+   "final_acc65": 0.1296875,
+   "tokens_per_sec": 1429.91520695798,
+   "discarded_windows": 0
+  }
+ ],
+ "excluded_rows": [],
+ "run_set_check": {
+  "ok": true,
+  "reason": ""
+ },
+ "spec_sha256_expected": "d931d3a16a68f1eac46eea347ee5ccdcbc70bc82efdd941d616b9b4e409422f6",
+ "complete": true
+}

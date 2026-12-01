@@ -1,0 +1,25 @@
+Stage 2.6 §G.4 Copy-64 pilot — GRU + BPTT only (spec v1.3.5)
+run_id: stage26_pilot_seed1; seed 1; 120,000 trained tokens; T_w=256
+BPTT Gate 0: PASS ({'registered': 30, 'executed': 30, 'passed': 30, 'failed': 0, 'refused': 0}) — source-bound to egc_nn260.py f0157c0b4697c83c…
+
+evaluations (acc65 / acc8 / pvalid):
+  1: @ 15104 tokens  0.1254 / 0.1254 / 0.9884
+  2: @ 30208 tokens  0.1125 / 0.1125 / 0.9934
+  3: @ 45056 tokens  0.1367 / 0.1367 / 0.9947
+  4: @ 60160 tokens  0.1367 / 0.1367 / 0.9952
+  5: @ 75008 tokens  0.1238 / 0.1238 / 0.9950
+  6: @ 90112 tokens  0.1234 / 0.1234 / 0.9964
+  7: @105216 tokens  0.1367 / 0.1367 / 0.9958
+  8: @120000 tokens  0.1297 / 0.1297 / 0.9961
+
+Gate 1: mu3 = 0.129948 -> band G1-B
+  reading: Above the best trivial policy — genuine learning evidence, below the clear marker
+  trend rising (last three): False (reported only)
+  action: Proceed to GRU-EGC derivation and implementation per plan; report curves and trend.
+
+References: uniform-65 acc65 = 0.015385; 3x chance = 0.046154; constant-symbol predictor = 0.125; clear marker = 0.5.
+Any value at or below 0.125 is NOT delayed recall (the constant-symbol policy scores 0.125 on uniform content).
+
+compute environment: Linux-5.10.134-013.15.kangaroo.al8.x86_64-x86_64-with-glibc2.41 — a sandbox, NOT the target laptop; no laptop-performance or offline-feasibility claim is made (§E.5, §G.7).
+training wall-clock: 83.9 s (1,430 tokens/s train-only); eval wall-clock: 6.8 s.
+discarded windows (D14): loss=0 grad=0.

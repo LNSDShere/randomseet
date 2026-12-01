@@ -1,0 +1,38 @@
+[params] L1=74496  L2=98688  heads=58179  GRU=173184  TOTAL=231363
+[params] float64 parameter bytes = 1850904 (1.7652 MiB)
+[params] Adam m+v state bytes    = 3701808 (3.5303 MiB)
+[task] episode=129 tokens; validation 40x129=5160 tokens, 40x64=2560 scored
+[task] benchmark copy distance (content k -> answer 65+k) = 65 steps
+[task] scored-position credit distance = 64 (target x[t+1] shift); K_min = inclusive chain covering the write = 65
+[tbptt] T_w=128: write-inside-window coverage = (T_w-64)/T_w = 0.5000 (empirical over 2560 episodes: 0.500000)
+[tbptt] T_w=256: write-inside-window coverage = (T_w-64)/T_w = 0.7500 (empirical over 2560 episodes: 0.750000)
+[tbptt] T_w=129 episode-aligned: every scored position has intra-window offset >= 65 > 64 -> coverage 1.0000 for same-episode writes (offset-128 target remains cross-episode)
+[egc] K_MAIN=96 reaches the write cell with margin 31; K_DIAG=32 cannot reach it (margin -33) -- documented, testable hypothesis
+[refs] uniform-65 acc65 = 0.015385; 3x-chance = 0.046154; constant-predictor = 0.125000; clear marker = 0.5
+[refs] trap zone [3x-chance, 1/8] = [0.046154, 0.125000] -- non-empty; results there are NOT evidence of recall
+[refs] acc8 chance = 0.125000; pvalid uniform = 0.123077
+[ops] per token: mm fwd=230144 bwd=205184; rank1_mul=230144; rank1_add=230144; MAC-equiv=665472
+[ops]   layer-1 backward skips the input adjoint (v1.3.1) and shares one U_n^T between (C.4) and the (C.5) carry term (v1.3.5): mm 49152 (3H^2, was 65536 at v1.3.1-v1.3.4 and 90496 at v1.1-v1.3), ew_add 1280 (10H, was 1536); layer-2 backward 98304 incl. the required W^(2)T cross-layer matvecs (was 114688)
+[ops] per token elementwise: ew_add=7948 ew_mul=5199 div=577 nonlinear=834 vec_reduce=6; vec_dot=0 (OC-11); control excluded (OC-10)
+[ops] 120k-token BPTT run = 7.9857e+10 MAC-equivalents (dense mm + rank1_mul; was 8.37888e+10 at v1.3.1-v1.3.4 and 8.6784e+10 before the v1.3.1 skip)
+[ops]   rank1_add=2.7617e+10  ew_add=9.5376e+08  ew_mul=6.2388e+08  div=6.9240e+07  nonlinear=1.0008e+08  vec_reduce=7.2000e+05
+[ops] Adam per element (OC-8, D18): m 2mul+1add; v 3mul+1add (g^2 counted); finalize 1mul+2add+1div+1nonlinear -> (6, 4, 1, 1) (v1.1's 5mul+3add was self-contradictory and omitted the square)
+[ops] Adam per window (OC-8) x469: ew_mul=6.5106e+08 ew_add=4.3404e+08 div=1.0851e+08 nonlinear=1.0851e+08
+[ops] grad-norm reporting per window (OC-9) x469: ew_mul=1.0851e+08 vec_reduce=13132 (one per tensor, 28/window) nonlinear=1.3132e+04
+[ops] lookahead extension (D16): 1876 layer-1-only forward cells = 1.3903e+08 MAC-equiv (0.174% of run total)
+[ops] 8 validation passes (forward mm only) = 9.5003e+09 MAC-equivalents (+ softmax/loss canonical ops per position, argmax reduce per position)
+[egc] K=96: ring depth D=124 slots, slot=12834 B (record 12826 + sidecar 8), ring bytes=1591416 (1.518 MiB); shared record schema unchanged at 12826 B
+[egc] K=32: ring depth D=60 slots, slot=12834 B (record 12826 + sidecar 8), ring bytes=770040 (0.734 MiB); shared record schema unchanged at 12826 B
+[mem] BPTT per-step cache = step record 12826 + V2/V24 detached targets 2048 = 14874 B (total unchanged; decomposition restated)
+[mem] BPTT window T_w=256: activation cache ~14874 B/step -> 3.63 MiB
+[egc] VP emission snapshot (v1.3): full 28-tensor vector = 1850904 B = 1.7652 MiB per distinct generation (COW-shared; 14 chain-read stores of D.6 total 1641472 B = 1.565 MiB)
+[egc] VP snapshot cap-based bound (caps 32/32/32): L1=59228928 L2=59228928 CE=59228928 -> total 177686784 B = 169.4553 MiB (supersedes the v1.2 14-store live-version bound of 96,534,528 B; live params already counted in E.1)
+[egc] per-tensor accounting: 96 distinct generations x 1850904 B = 177686784 B -- IDENTICAL to the per-queue total (slack 0; the v1.2 6,324,224 B pair-coupling slack is gone: every event pins all 28 stores)
+[egc] deadline-aware bound (Delta<=16, CE queue <= 16 pending): 148072320 B = 141.2128 MiB; the cap-based bound stays the declared one (deadline distribution is an unresolved default, O-1)
+[egc] per-event MAC-equiv at K=96: VP certified fast path L1=11849984 L2=30740480 CE=30724352; VP recompute under drift = A: L1=18973056 L2=47308800 CE=47284608 (exactness is by construction -- snapshot + span recompute -- not by cache identity; spec D.2a; chain steps exclude the never-consumed layer-1 input adjoint, v1.3.1; one shared U_n^T per layer step, v1.3.5)
+[egc]   chain step MAC-equiv: layer-1-only 123264 (mm 49152 + rank1 74112, was 139,648 at v1.3.1-v1.3.4 and 164,608 before the v1.3.1 skip); both-layer 319872 (mm 147456 + rank1 172416, was 352,640 at v1.3.1-v1.3.4 and 377,600)
+[egc]   head backward per event: token head 16640 (adjoint matvec 8320 + outer product 8320); 128-wide head 32768 (16384 + 16384); A forward head adds gemv 8320 (token) / 16384 (128-wide)
+[egc]   VP elementwise per event, certified fast path (ew_add / rank1_add): L1 123010 / 7123072; L2 270592 / 16568320; CE 270466 / 16560256 (ew_mul = chain only: 147456 L1, 294912 L2/CE; ew_add reduced by the v1.3.1 input-adjoint skip: was 147,586/295,168/295,042); A adds the span-recompute elementwise ops (per cell L1 1280/640/256/384 ew_add/ew_mul/div/nonlinear; both layers double them) and the forward-head ops (bias ew_add; CE softmax 65 ew_add + 65 nonlinear + 65 div + 2 vec_reduce)
+[egc] sparse-Adam affected elements per applied event (D17, OC-8 rates 6mul+4add+1div+1nonlinear per element): L1=82881 L2=189696 CE=181569
+[mem] per-event unique record <= ~4104 B (+ one full 12834 B slot copy only if copy-on-evict ever fires; expected zero); thresholds/histograms/stability < 10 KB (fixed arrays)
+ALL ASSERTIONS PASSED
